@@ -79,7 +79,7 @@ def processing(monkeypatch):
         delete_collection=AsyncMock(side_effect=AssertionError('Excluded files must not delete vectors')),
     )
     monkeypatch.setattr(retrieval, 'ASYNC_VECTOR_DB_CLIENT', vector)
-    save_docs = Mock(return_value=True)
+    save_docs = AsyncMock(return_value=True)
     monkeypatch.setattr(retrieval, 'save_docs_to_vector_db', save_docs)
     monkeypatch.setattr(retrieval, 'has_duplicate_content', Mock(return_value=False))
 
@@ -203,6 +203,12 @@ async def test_batch_excludes_original_only_files_but_indexes_searchable_text(pr
     if include_searchable_file:
         p.records['text'] = stored_file('text', 'report.txt', 'text/plain')
         p.records['text'].data['content'] = 'Searchable operational report'
+
+        async def searchable_chunks(*, collection_name, filter):
+            assert collection_name == 'file-text' and filter == {'file_id': 'text'}
+            return None
+
+        p.vector.query.side_effect = searchable_chunks
     form = retrieval.BatchProcessFilesForm(files=list(p.records.values()), collection_name='kb')
     response = await retrieval.process_files_batch(p.request, form, p.user, p.db)
 

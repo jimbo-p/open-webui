@@ -1,6 +1,6 @@
 """Keep saved chats small enough to load, save and replay.
 
-A chat is loaded and saved whole on every turn and every open, so one ~900 MB chat took a 16 GB task out. The rules:
+The web client can request an entire conversation. Bound the replayable copies in storage and on reads.
 
 1. Only saved copies are bounded: tool results, citation excerpts, and copies of file text. What people type, what
    models write, ask_user answers, approval and agent resolutions, and hidden context the model must keep whole
@@ -27,7 +27,7 @@ A chat is loaded and saved whole on every turn and every open, so one ~900 MB ch
    bounds are stable on their own output. Caps are stepped (at most 1.5x apart) and each cut aims below the budget
    (unread copies toward the watermark, replayed ones toward 90% of it), so steady growth shortens the results that
    just left the protected turns and re-shortens older ones only when the cap steps down. A result the tool loop
-   already capped at TOOL_RESULT_MAX_CHARS, with its own note, is not cut again.
+   already capped at TOOL_OUTPUT_MAX_CHARS, with its own note, is not cut again.
 
 Inputs are never modified: a message that needs bounding is copied first, because callers such as the tool loop
 keep using their live objects for the model.
@@ -73,7 +73,7 @@ WATERMARK = 0.75
 # for all of them, largest first, but never more than one step below what the budget itself needs. That leaves room
 # for the next turns, and older copies are cut again only when the cap steps down.
 REPLAYED_TARGET = 0.9
-# The tool loop keeps the first TOOL_RESULT_MAX_CHARS characters of a larger result and appends its own short note
+# The tool loop keeps the first TOOL_OUTPUT_MAX_CHARS characters of a larger result and appends its own short note
 # (about 150 characters); a text over the per-result cap by no more than this is that output, and is not cut again.
 CAPPED_RESULT_NOTE_ROOM = 300
 # Replies of several models to one prompt are created together, at most this many seconds apart; a later reply to the
@@ -83,6 +83,7 @@ SAME_START_SECONDS = 1
 OMITTED_MARK = 'content_in_file_record'
 
 _compaction = {'enabled': False}
+_tool_limit = {}
 
 
 def enabled() -> bool:
@@ -94,10 +95,16 @@ def note_compaction_enabled(value: bool) -> None:
     _compaction['enabled'] = bool(value)
 
 
+def note_tool_output_limit(value: int | None) -> None:
+    _tool_limit['chars'] = value
+
+
 def _limits() -> SimpleNamespace:
+    from open_webui.config import TOOL_OUTPUT_MAX_CHARS
+
     # Read at call time so an operator change or a test override applies without a restart of this module.
     return SimpleNamespace(
-        tool_result=env.TOOL_RESULT_MAX_CHARS,
+        tool_result=_tool_limit.get('chars', TOOL_OUTPUT_MAX_CHARS) or env.CHAT_MESSAGE_TOOL_OUTPUT_MAX_CHARS,
         message_tool=env.CHAT_MESSAGE_TOOL_OUTPUT_MAX_CHARS,
         source_document=env.CHAT_SOURCE_DOCUMENT_MAX_CHARS,
         message_sources=env.CHAT_MESSAGE_SOURCES_MAX_CHARS,
@@ -372,10 +379,10 @@ def bound_files(files, droppable_files=None):
         return files
 
 
-def inline_file_ids(chat) -> set[str]:
-    """Ids of attachments whose copied text is over the inline limit, in a chat body."""
+def inline_files(chat):
+    """Yield attachments with inline text above the configured limit."""
     if not enabled() or not isinstance(chat, dict):
-        return set()
+        return
     limit = _limits().inline_file
     history = chat.get('history') if isinstance(chat.get('history'), dict) else {}
     messages = history.get('messages') if isinstance(history.get('messages'), dict) else {}
@@ -383,12 +390,14 @@ def inline_file_ids(chat) -> set[str]:
     lists.append(chat.get('files'))
     listed = chat.get('messages')
     lists.extend(m.get('files') for m in (listed if isinstance(listed, list) else []) if isinstance(m, dict))
-    return {
-        item['id']
-        for files in lists
-        for item in (files if isinstance(files, list) else [])
-        if _is_attachment(item) and _inline_text_length(item) > limit
-    }
+    for files in lists:
+        for item in files if isinstance(files, list) else []:
+            if _is_attachment(item) and _inline_text_length(item) > limit:
+                yield item
+
+
+def inline_file_ids(chat) -> set[str]:
+    return {item['id'] for item in inline_files(chat)}
 
 
 # ---------------------------------------------------------------------------------------------------------------------

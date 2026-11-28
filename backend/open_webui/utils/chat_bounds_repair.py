@@ -223,6 +223,12 @@ def _connect():
     connection = psycopg.connect(url, application_name='open-webui-chat-bounds-repair')
     connection.execute("SET statement_timeout = '900s'")
     connection.execute("SET lock_timeout = '5s'")
+    if connection.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('chat_message') "
+        "AND attname='data' AND NOT attisdropped)"
+    ).fetchone()[0]:
+        connection.close()
+        sys.exit('This legacy chat repair requires a pre-0.13.5 database with history stored in chat.chat.')
     connection.commit()
     return connection
 

@@ -23,7 +23,6 @@ pytestmark = pytest.mark.skipif(not DATABASE_URL, reason='Requires an isolated P
 def small_limits(monkeypatch):
     for name, value in {
         'CHAT_STORAGE_BOUNDS': True,
-        'TOOL_RESULT_MAX_CHARS': 400_000,
         'CHAT_MESSAGE_TOOL_OUTPUT_MAX_CHARS': 600_000,
         'CHAT_SOURCE_DOCUMENT_MAX_CHARS': 10_000,
         'CHAT_MESSAGE_SOURCES_MAX_CHARS': 25_000,
@@ -34,6 +33,7 @@ def small_limits(monkeypatch):
         'CHAT_TRIM_OLD_PREVIEW_CHARS': 1_000,
     }.items():
         monkeypatch.setattr(env, name, value)
+    monkeypatch.setitem(chat_bounds._tool_limit, 'chars', 400_000)
     monkeypatch.setitem(chat_bounds._compaction, 'enabled', False)
 
 

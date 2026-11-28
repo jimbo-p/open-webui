@@ -84,7 +84,7 @@ async def timer_db(monkeypatch, tmp_path):
         }
         async with factory() as db:
             if await db.get(Chat, parent) is None:
-                db.add(Chat(id=parent, user_id='owner', title='Parent', chat={'history': {'messages': {}}}, meta={}))
+                db.add(Chat(id=parent, user_id='owner', title='Parent', chat={}, meta={}))
             db.add(
                 Chat(
                     id=timer_id,
@@ -124,13 +124,14 @@ async def test_claim_batch_is_fair_and_keeps_unadmitted_work_pending(timer_db):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('busy', ['local', 'response'])
-async def test_busy_parent_queues_without_loading_parent_json(timer_db, monkeypatch, busy):
+async def test_busy_parent_queues_without_loading_parent_history(timer_db, monkeypatch, busy):
     db = timer_db
     original = await db.seed()
     reads = []
 
     def record_sql(connection, cursor, statement, parameters, context, many):
-        if 'SELECT' in statement.upper() and 'chat.chat' in statement and 'parent' in parameters:
+        reads_history = 'chat.chat' in statement or 'FROM chat_message' in statement
+        if 'SELECT' in statement.upper() and reads_history and 'parent' in parameters:
             reads.append(statement)
 
     event.listen(db.engine.sync_engine, 'before_cursor_execute', record_sql)
@@ -165,7 +166,8 @@ async def test_stale_claim_cannot_rearm_error_or_deliver(timer_db):
     row = await db.load('timer')
     parent = await db.load('parent')
     assert row.meta['status'] == 'running' and row.meta['timer_claim_id'] == 'new-claim'
-    assert parent.chat['history']['messages'] == {}
+    assert parent.current_message_id is None
+    assert await timers.ChatMessages.get_messages_map_by_chat_id('parent') is None
     db.app.state.CHAT_COMPLETION_HANDLER.assert_not_awaited()
 
 
@@ -205,20 +207,22 @@ async def test_delivery_failures_are_atomic_or_visible_without_replay(timer_db, 
     await timers.execute_due_timer(db.app, 'timer', 'claim')
     row = await db.load('timer')
     parent = await db.load('parent')
-    messages = parent.chat['history']['messages']
+    messages = await timers.ChatMessages.get_messages_map_by_chat_id('parent') or {}
     if failure == 'upsert':
         assert row.meta['status'] == 'pending'
-        assert messages == {}
+        assert messages == {} and parent.current_message_id is None
     else:
         assert row.meta['status'] == 'error'
         assistants = [message for message in messages.values() if message['role'] == 'assistant']
         assert len(messages) == 2 and len(assistants) == 1
+        assert parent.current_message_id == assistants[0]['id']
+        assert messages[assistants[0]['parentId']]['childrenIds'] == [assistants[0]['id']]
         assert assistants[0]['done'] is True and assistants[0]['error']['content']
         saved = await timers.ChatMessages.get_message_by_id(f'parent-{assistants[0]["id"]}')
         assert saved.done is True and saved.error
         await timers.rearm_due_timer('timer', 'claim')
         assert (await db.load('timer')).meta['status'] == 'error'
-    assert len(parent.chat['history']['messages']) <= 2
+        assert await timers.ChatMessages.get_messages_map_by_chat_id('parent') == messages
 
 
 @pytest.mark.asyncio
@@ -238,7 +242,10 @@ async def test_post_handoff_error_preserves_live_response(timer_db):
         assert await timers.execute_due_timer(db.app, 'timer', 'claim') == ['response']
         assert not response.done()
         assert (await db.load('timer')).meta['status'] == 'completed'
-        assert len((await db.load('parent')).chat['history']['messages']) == 2
+        messages = await timers.ChatMessages.get_messages_map_by_chat_id('parent')
+        assert len(messages) == 2
+        current = messages[(await db.load('parent')).current_message_id]
+        assert current['role'] == 'assistant' and current['meta']['task_id'] == 'response'
     finally:
         finish.set()
         await response

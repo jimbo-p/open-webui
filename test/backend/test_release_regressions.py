@@ -50,8 +50,8 @@ async def test_long_tool_run_compacts_from_reported_usage_without_splitting_pair
     )
     summarize = AsyncMock(return_value='The investigation found three matching rows.')
     monkeypatch.setattr(compaction, '_generate_summary', summarize)
-    kept, summary, did_compact = await compaction.compact_messages_for_request(
-        None, None, None, messages, {}, 'model', {}
+    kept, summary, did_compact = await compaction.compact_messages(
+        None, None, None, await compaction.split_messages(messages, {}), {}, 'model', {}
     )
     assert did_compact and summary == summarize.return_value
     assert kept[0]['role'] == 'assistant' and kept[0]['tool_calls']
@@ -65,16 +65,18 @@ def test_tool_context_counts_fresh_results_and_uses_latest_call_not_cumulative_b
         {'prompt_tokens': 80000, 'completion_tokens': 1000}, {'prompt_tokens': 20000, 'completion_tokens': 1000}
     )
     messages[-2]['usage'] = usage
-    assert not compaction._exceeds_token_threshold(messages, '', None, 60000)
+    assert compaction._estimate_request_tokens(messages, '', None) <= 60000
     messages[-1]['content'] = 'x' * 200000
-    assert compaction._exceeds_token_threshold(messages, '', None, 60000)
+    assert compaction._estimate_request_tokens(messages, '', None) > 60000
 
 
-def test_tool_context_without_provider_usage_still_estimates_and_can_be_disabled():
+@pytest.mark.asyncio
+async def test_tool_context_without_provider_usage_still_estimates_and_can_be_disabled(monkeypatch):
     messages = tool_rounds()
     messages[-1]['content'] = 'x' * 200000
-    assert compaction._exceeds_token_threshold(messages, '', None, 40000)
-    assert not compaction._exceeds_token_threshold(messages, '', None, 0)
+    assert compaction._estimate_request_tokens(messages, '', None) > 40000
+    monkeypatch.setattr(compaction, '_load_config', AsyncMock(return_value={'enable': False}))
+    assert not (await compaction.split_messages(messages, {})).compacted
 
 
 @pytest.mark.parametrize(

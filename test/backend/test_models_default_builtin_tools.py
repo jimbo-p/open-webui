@@ -37,8 +37,8 @@ async def test_effective_defaults_merge_categories_without_rewriting_saved_model
         name='Model',
         base_model_id=None,
         is_active=True,
-        params=SimpleNamespace(model_dump=lambda: {}),
-        model_dump=lambda: {'id': 'model', 'meta': copy.deepcopy(saved_meta), 'params': {}},
+        params=SimpleNamespace(model_dump=lambda **kwargs: {}),
+        model_dump=lambda **kwargs: {'id': 'model', 'meta': copy.deepcopy(saved_meta), 'params': {}},
     )
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(redis=None, MODELS={}, BASE_MODELS=[])))
     monkeypatch.setattr(models, 'ENABLE_FUNCTIONS', False)
