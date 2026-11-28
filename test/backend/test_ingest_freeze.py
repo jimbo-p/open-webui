@@ -64,9 +64,16 @@ def random_words(rng, n=None):
 def random_line(rng):
     kind = rng.random()
     if kind < 0.2:
-        return rng.choice(['', ' ', '  ']) + '#' * rng.randint(1, 7) + rng.choice([' ', '', 'x', ' \t']) + random_words(rng)
+        return (
+            rng.choice(['', ' ', '  '])
+            + '#' * rng.randint(1, 7)
+            + rng.choice([' ', '', 'x', ' \t'])
+            + random_words(rng)
+        )
     if kind < 0.3:
-        return rng.choice(['```', '```python', '``` x ```', '```a```', '~~~', '~~~js', ' ```', '````', '**B**', '***C***'])
+        return rng.choice(
+            ['```', '```python', '``` x ```', '```a```', '~~~', '~~~js', ' ```', '````', '**B**', '***C***']
+        )
     if kind < 0.45:
         return rng.choice(['', ' ', '\t', '\r', '\x0b', '\x00', '​'])
     if kind < 0.5:
@@ -149,7 +156,9 @@ def test_markdown_splitter_matches_langchain(monkeypatch, step, settings):
 def test_chunks_without_start_index_equal_old_chunks(make):
     rng = random.Random(7)
     docs = [
-        Document(page_content=random_markdown(rng) * 3, metadata={'name': f'f{i}.md', 'file_id': f'f{i}', 'source': 's'})
+        Document(
+            page_content=random_markdown(rng) * 3, metadata={'name': f'f{i}.md', 'file_id': f'f{i}', 'source': 's'}
+        )
         for i in range(30)
     ]
     docs.append(Document(page_content=one_line_json(20_000), metadata={'name': 'x.json', 'source': 'x.json'}))
@@ -177,7 +186,9 @@ def test_markdown_split_of_one_long_line_releases_the_gil():
     result = {}
 
     def split():
-        result['chunks'] = LinearMarkdownHeaderTextSplitter(headers_to_split_on=HEADERS, strip_headers=False).split_text(text)
+        result['chunks'] = LinearMarkdownHeaderTextSplitter(
+            headers_to_split_on=HEADERS, strip_headers=False
+        ).split_text(text)
         done.set()
 
     worker = threading.Thread(target=split)
@@ -238,18 +249,19 @@ def split_only(monkeypatch):
 
     monkeypatch.setattr(retrieval, 'NumpyTokenTextSplitter', RecordingTokenTextSplitter)
     # An existing collection with add=False returns before any embedding call.
-    monkeypatch.setattr(retrieval, 'get_vector_db_client', lambda: SimpleNamespace(has_collection=lambda **_: True))
+    monkeypatch.setattr(retrieval.ASYNC_VECTOR_DB_CLIENT, 'has_collection', AsyncMock(return_value=True))
     return SimpleNamespace(retrieval=retrieval, record=record, recording=recording)
 
 
-def test_save_docs_chunks_match_the_upstream_pipeline(monkeypatch, split_only):
+@pytest.mark.asyncio
+async def test_save_docs_chunks_match_the_upstream_pipeline(monkeypatch, split_only):
     retrieval, record = split_only.retrieval, split_only.record
     rng = random.Random(11)
     text = '\n\n'.join(random_markdown(rng) for _ in range(300)) + '\n\n' + one_line_json(30_000)
     docs = [Document(page_content=text, metadata={'name': 'n.md', 'file_id': 'f', 'source': 'n.md'})]
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
 
-    assert retrieval.save_docs_to_vector_db(request, docs, 'c', prod_like_config()) is True
+    assert await retrieval.save_docs_to_vector_db(request, docs, 'c', prod_like_config()) is True
     new = record['chunks'].pop()
     assert record['kwargs'][-1]['add_start_index'] is False
 
@@ -268,7 +280,7 @@ def test_save_docs_chunks_match_the_upstream_pipeline(monkeypatch, split_only):
     monkeypatch.setattr(retrieval, 'LinearMarkdownHeaderTextSplitter', MarkdownHeaderTextSplitter)
     monkeypatch.setattr(retrieval, 'NumpyTokenTextSplitter', OldTokenTextSplitter)
     monkeypatch.setattr(retrieval, 'get_splitter_length_function', old_length_function)
-    assert retrieval.save_docs_to_vector_db(request, docs, 'c', prod_like_config()) is True
+    assert await retrieval.save_docs_to_vector_db(request, docs, 'c', prod_like_config()) is True
     old = record['chunks'].pop()
 
     assert len(new) > 10 and all('start_index' in doc.metadata for doc in old)
@@ -276,12 +288,13 @@ def test_save_docs_chunks_match_the_upstream_pipeline(monkeypatch, split_only):
     assert without_start_index(new) == without_start_index(old)
 
 
-def test_save_docs_token_split_skips_the_start_index_search(split_only):
+@pytest.mark.asyncio
+async def test_save_docs_token_split_skips_the_start_index_search(split_only):
     retrieval, record = split_only.retrieval, split_only.record
     docs = [Document(page_content=one_line_json(20_000_000), metadata={'name': 'x.json', 'source': 'x.json'})]
     config = prod_like_config(**{'rag.enable_markdown_header_text_splitter': False})
 
-    assert retrieval.save_docs_to_vector_db(SimpleNamespace(), docs, 'c', config) is True
+    assert await retrieval.save_docs_to_vector_db(SimpleNamespace(), docs, 'c', config) is True
     assert all('start_index' not in doc.metadata for doc in record['chunks'][-1])
     # With add_start_index=True, create_documents adds about 13 s of str.find on top of split_text here.
     assert record['split_documents'] - record['split_text'] < 1.0
@@ -399,7 +412,9 @@ async def test_status_query_does_not_load_data_content(monkeypatch, tmp_path, ur
             await conn.execute(text(f'CREATE SCHEMA {schema}'))
     engine = create_async_engine(url, json_deserializer=counting_loads, connect_args=connect_args)
     statements = []
-    event.listen(engine.sync_engine, 'before_cursor_execute', lambda _c, _cur, statement, *_: statements.append(statement))
+    event.listen(
+        engine.sync_engine, 'before_cursor_execute', lambda _c, _cur, statement, *_: statements.append(statement)
+    )
     try:
         async with engine.begin() as conn:
             await conn.run_sync(File.__table__.create)
@@ -445,14 +460,18 @@ TOKEN_TEXTS = FIXED_TEXTS + [
 
 @pytest.mark.parametrize('chunk_size,chunk_overlap', [(1400, 200), (60, 12), (5, 4), (1, 0)])
 def test_numpy_token_splitter_matches_langchain(chunk_size, chunk_overlap):
-    kwargs = dict(encoding_name='cl100k_base', chunk_size=chunk_size, chunk_overlap=chunk_overlap, disallowed_special=())
+    kwargs = dict(
+        encoding_name='cl100k_base', chunk_size=chunk_size, chunk_overlap=chunk_overlap, disallowed_special=()
+    )
     upstream = TokenTextSplitter(**kwargs)
     numpy_splitter = NumpyTokenTextSplitter(**kwargs)
     rng = random.Random(f'tok-{chunk_size}')
     for text in TOKEN_TEXTS + [random_markdown(rng) for _ in range(150)]:
         assert numpy_splitter.split_text(text) == upstream.split_text(text), repr(text[:200])
     docs = [Document(page_content=text, metadata={'i': i}) for i, text in enumerate(TOKEN_TEXTS)]
-    assert without_start_index(numpy_splitter.split_documents(docs)) == without_start_index(upstream.split_documents(docs))
+    assert without_start_index(numpy_splitter.split_documents(docs)) == without_start_index(
+        upstream.split_documents(docs)
+    )
 
 
 def test_numpy_token_splitter_keeps_langchain_errors():

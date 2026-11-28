@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from open_webui.models import skills as skills_model
-from open_webui.utils import middleware
+from open_webui.routers import memories as memories_router
+from open_webui.utils import context_compaction, memory, middleware
 from open_webui.utils.misc import get_last_tool_result, get_tool_results
 
 MODEL_ID = 'gpt-test'
@@ -72,12 +73,13 @@ def chat(monkeypatch):
     async def builtin_tools(*args, **kwargs):
         return {'view_skill': {'spec': {'name': 'view_skill', 'parameters': {}}, 'callable': view_skill}}
 
-    async def compact(request, form_data, user_, messages, metadata, model_id, models, system_prompt=''):
-        state.summarized = copy.deepcopy(form_data['messages']) if form_data else None
-        if state.compact is None:
-            return messages, None, []
-        count, summary = state.compact
-        return messages[count:], summary, messages[:count]
+    async def split(messages, metadata, system_prompt=''):
+        count = state.compact[0] if state.compact else 0
+        return context_compaction.MessageSplit([], None, messages[:count], messages[count:])
+
+    async def summarize(request, form_data, *args):
+        state.summarized = copy.deepcopy(form_data['messages'])
+        return state.compact[1]
 
     async def get_skills(user_id, ids=None):
         return list(state.skills)
@@ -101,21 +103,19 @@ def chat(monkeypatch):
     monkeypatch.setattr(middleware, 'get_event_call', AsyncMock(return_value=AsyncMock()))
     monkeypatch.setattr(middleware, 'get_system_oauth_token', AsyncMock(return_value=None))
     monkeypatch.setattr(middleware, 'has_permission', AsyncMock(return_value=True))
-    monkeypatch.setattr(middleware, 'get_terminal_connections', AsyncMock(return_value=[]))
     monkeypatch.setattr(middleware, 'filter_user_terminal_tools', AsyncMock())
     monkeypatch.setattr(middleware, 'apply_tool_search', AsyncMock(return_value=set()))
     monkeypatch.setattr(middleware, 'get_builtin_tools', builtin_tools)
     monkeypatch.setattr(
         middleware, 'apply_summary_checkpoint', AsyncMock(side_effect=lambda messages: (messages, None))
     )
-    monkeypatch.setattr(middleware, 'compact_messages_for_request', compact)
-    monkeypatch.setattr(
-        middleware,
-        'preload_memory',
-        AsyncMock(
-            return_value=middleware.hidden_tool_result('recall_memories', '<memories>Prefers SI units.</memories>')
-        ),
-    )
+    monkeypatch.setattr(middleware, 'split_messages', split)
+    monkeypatch.setattr(context_compaction, '_generate_summary', summarize)
+
+    state.memory = SimpleNamespace(id='mem-1', type='user', path=None, updated_at=0, content='Prefers SI units.')
+    monkeypatch.setattr(memory.Memories, 'get_memories_by_user_id', AsyncMock(return_value=[state.memory]))
+    monkeypatch.setattr(memory, 'has_permission', AsyncMock(return_value=True))
+    monkeypatch.setattr(memories_router, 'query_memory', AsyncMock(return_value=None))
 
     model = {
         'id': MODEL_ID,
@@ -202,8 +202,8 @@ async def test_the_next_request_starts_with_this_request(chat):
     reply['output'] = [*copy.deepcopy(output), *reply['output']]
     second, output = await chat.run([user('u1', 'Hello'), reply, user('u2', 'Again')], features={'memory': True})
     assert second[: len(first)] == first
-    # Only this turn's memory recall is new.
-    assert hidden_names(output) == ['recall_memories']
+    assert hidden_names(output) == []
+    assert len(get_tool_results(second, 'recall_memories')) == 1
     assert len(get_tool_results(second, 'list_available_skills')) == 1
 
 
@@ -275,11 +275,17 @@ async def test_explicit_skill_activation_loads_once_and_again_after_compaction(c
 
 
 @pytest.mark.asyncio
-async def test_memory_recall_keeps_its_place_before_compaction(chat):
-    messages, output = await chat.run([user('u1', 'Hello')], features={'memory': True})
+async def test_memory_recall_follows_compaction_and_replaces_the_removed_copy(chat):
+    first, saved = await chat.run([user('u1', 'Hello')], features={'memory': True})
+    assert hidden_names(saved) == ['recall_memories', 'list_available_skills', 'list_attached_knowledge']
+    (original,) = get_tool_results(first, 'recall_memories')
+    assert 'Prefers SI units.' in original
+    reply = assistant('a1', 'Hello.')
+    reply['output'] = [*saved, *reply['output']]
+    chat.compact = (2, 'The user greeted the assistant.')
+    chat.memory.content = 'Prefers field units.'
+    messages, output = await chat.run([user('u1', 'Hello'), reply, user('u2', 'Continue')], features={'memory': True})
     assert hidden_names(output) == ['recall_memories', 'list_available_skills', 'list_attached_knowledge']
-    tool_names = [call['function']['name'] for m in messages for call in m.get('tool_calls') or []]
-    assert tool_names == ['recall_memories', 'list_available_skills', 'list_attached_knowledge']
-    # Unchanged for memory: this turn's recall is still part of what compaction sees.
-    assert get_tool_results(chat.summarized, 'recall_memories') == ['<memories>Prefers SI units.</memories>']
-    assert get_tool_results(chat.summarized, 'list_available_skills') == []
+    (recalled,) = get_tool_results(messages, 'recall_memories')
+    assert 'Prefers field units.' in recalled and 'Prefers SI units.' not in recalled
+    assert get_tool_results(chat.summarized, 'recall_memories') == [original]

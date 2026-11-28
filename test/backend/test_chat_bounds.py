@@ -26,7 +26,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 def small_limits(monkeypatch):
     for name, value in {
         'CHAT_STORAGE_BOUNDS': True,
-        'TOOL_RESULT_MAX_CHARS': 4_000,
         'CHAT_MESSAGE_TOOL_OUTPUT_MAX_CHARS': 6_000,
         'CHAT_SOURCE_DOCUMENT_MAX_CHARS': 1_000,
         'CHAT_MESSAGE_SOURCES_MAX_CHARS': 2_500,
@@ -37,6 +36,7 @@ def small_limits(monkeypatch):
         'CHAT_TRIM_OLD_PREVIEW_CHARS': 300,
     }.items():
         monkeypatch.setattr(env, name, value)
+    monkeypatch.setitem(chat_bounds._tool_limit, 'chars', 4_000)
     monkeypatch.setitem(chat_bounds._compaction, 'enabled', False)
 
 
@@ -447,24 +447,18 @@ async def chat_db(monkeypatch, tmp_path):
 
 async def seed_chat(factory, messages, current_id, *, rows=None, chat=None):
     async with factory() as session:
-        body = chat if chat is not None else {'title': 'T', 'history': {'messages': messages, 'currentId': current_id}}
-        session.add(Chat(id='c', user_id='owner', title='T', chat=body, created_at=0, updated_at=0))
-        for message_id, message in messages.items():
-            if rows is not None and message_id not in rows:
-                continue
-            session.add(
-                ChatMessage(
-                    id=f'c-{message_id}',
-                    chat_id='c',
-                    user_id='owner',
-                    role=message['role'],
-                    parent_id=message.get('parentId'),
-                    content=message.get('content'),
-                    output=message.get('output'),
-                    created_at=0,
-                    updated_at=0,
-                )
+        from unittest.mock import patch
+
+        body = chat if chat is not None else {'title': 'T'}
+        session.add(
+            Chat(
+                id='c', user_id='owner', title='T', chat=body, current_message_id=current_id, created_at=0, updated_at=0
             )
+        )
+        with patch.object(env, 'CHAT_STORAGE_BOUNDS', False):
+            for message_id, message in messages.items():
+                if rows is None or message_id in rows:
+                    session.add(ChatMessages._build_message(f'c-{message_id}', 'c', 'owner', message, 0))
         await session.commit()
 
 
@@ -476,7 +470,9 @@ async def stored(factory, chat_id='c'):
             for row in (await session.execute(ChatMessage.__table__.select())).all()
             if row.chat_id == chat_id
         }
-        return chat.chat, rows
+        assert 'history' not in chat.chat and 'messages' not in chat.chat
+        history = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=session) or {}
+        return {**chat.chat, 'history': {'messages': history, 'currentId': chat.current_message_id}}, rows
 
 
 def row_texts(row):
@@ -486,7 +482,7 @@ def row_texts(row):
 
 
 @pytest.mark.asyncio
-async def test_saving_a_reply_heals_an_oversized_chat_in_both_stores(small_limits, chat_db, monkeypatch):
+async def test_saving_a_reply_heals_oversized_rows_without_recreating_a_blob(small_limits, chat_db, monkeypatch):
     # Seed an oversized chat as it was saved before the bounds existed.
     monkeypatch.setattr(env, 'CHAT_STORAGE_BOUNDS', False)
     messages = chain(3, [3_900, 3_900])
@@ -520,11 +516,10 @@ async def test_a_message_without_a_row_gets_no_partial_row(small_limits, chat_db
     monkeypatch.setattr(env, 'CHAT_STORAGE_BOUNDS', True)
     assert await Chats.update_chat_by_id('c', {'models': ['m']}) is not None
     chat, rows = await stored(chat_db)
-    assert 'a0' not in rows  # left for the backfill, which writes the whole bounded message
-    assert 'Saved copy shortened' in output_texts(chat['history']['messages']['a0'])[0]
+    assert 'a0' not in rows and 'a0' not in chat['history']['messages']
     assert row_texts(rows['a1']) == output_texts(chat['history']['messages']['a1'])
     replay = await Chats.get_messages_map_by_chat_id('c')
-    assert replay['a0']['role'] == 'assistant' and replay['a0']['parentId'] == 'u0'
+    assert 'a0' not in replay
 
 
 @pytest.mark.asyncio
@@ -551,7 +546,8 @@ async def test_the_frontend_saving_a_whole_chat_back_stays_bounded(small_limits,
     assert updated is not None
     chat, rows = await stored(chat_db)
     assert sum(len(text) for text in output_texts(chat['history']['messages']['a0'])) <= 6_000
-    assert chat['messages'][1] == chat['history']['messages']['a0']
+    assert 'messages' not in chat
+    assert updated.chat['messages'][1] == updated.chat['history']['messages']['a0']
     assert row_texts(rows['a0']) == output_texts(chat['history']['messages']['a0'])
 
 
@@ -569,6 +565,41 @@ async def test_forked_and_imported_chats_write_rows_from_the_bounded_chat(small_
     assert bulk(chat['history']['messages']) <= 10_000
     for message_id in chat['history']['messages']:
         assert row_texts(rows[message_id]) == output_texts(chat['history']['messages'][message_id])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('overlap', [False, True])
+async def test_migrated_tool_trace_survives_a_partial_save_and_visible_replay(chat_db, overlap):
+    from importlib import import_module
+
+    migration = import_module('open_webui.migrations.versions.5e7a2c9d4b13_move_chat_history_to_chat_message')
+    message = tool_message('a', [60])
+    analytics = tool_message('a', [80])['output'] if overlap else None
+    async with chat_db() as session:
+        legacy = {'history': {'messages': {'a': message}, 'currentId': 'a'}}
+        session.add(Chat(id='c', user_id='owner', title='T', chat=legacy, created_at=0, updated_at=0))
+        session.add(
+            ChatMessage(
+                id='c-a',
+                chat_id='c',
+                user_id='owner',
+                role='assistant',
+                content='',
+                output=analytics,
+                created_at=0,
+                updated_at=0,
+            )
+        )
+        await session.flush()
+        await session.run_sync(lambda db: migration._move_chat_history(db.connection(), 'c', 'owner', legacy, 'a'))
+        await session.commit()
+
+    for patch in ({'statusHistory': [{'done': True}]}, {'output': message['output']}):
+        await ChatMessages.upsert_message('a', 'c', 'owner', patch)
+        async with chat_db() as session:
+            saved = await session.get(ChatMessage, 'c-a')
+            assert ChatMessages.to_message(saved)['output'] == message['output']
+            assert saved.output == (analytics if overlap else message['output'])
 
 
 def test_the_one_off_repair_plans_the_same_bounds_for_both_stores(small_limits):
@@ -690,7 +721,10 @@ async def test_attachment_text_is_dropped_only_when_its_file_record_holds_it(sma
                          created_at=0, updated_at=0))  # fmt: skip
         await session.commit()
     await seed_chat(chat_db, messages, 'u0')
-    assert await Chats.update_chat_by_id('c', {'title': 'Renamed'}) is not None
+    assert (
+        await Chats.update_chat_by_id('c', {'title': 'Renamed', 'history': {'messages': messages, 'currentId': 'u0'}})
+        is not None
+    )
     chat, _ = await stored(chat_db)
     kept, elsewhere = chat['history']['messages']['u0']['files']
     assert 'content' not in kept['file']['data'] and kept['file']['data'][chat_bounds.OMITTED_MARK] is True
@@ -801,7 +835,7 @@ async def test_the_messages_list_never_holds_more_than_the_history(small_limits,
     chat, _ = await stored(chat_db)
     history = chat['history']['messages']
     assert bulk(history) == bulk(bounded)
-    assert all(message == history[message['id']] for message in chat['messages'])
+    assert 'messages' not in chat
 
 
 @pytest.mark.asyncio
@@ -814,13 +848,16 @@ async def test_attachment_text_stays_unless_the_owner_holds_the_same_file(small_
                'files': [attachment('theirs'), attachment('other-text'), attachment('mine')]},
     }  # fmt: skip
     async with chat_db() as session:
-        for file_id, owner, text in (('theirs', 'someone-else', 'x' * 900), ('other-text', 'owner', 'y' * 10),
+        for file_id, owner, text in (('theirs', 'someone-else', 'x' * 900), ('other-text', 'owner', 'y' * 900),
                                      ('mine', 'owner', 'x' * 900)):  # fmt: skip
             session.add(File(id=file_id, user_id=owner, filename='a', data={'content': text}, meta={}, created_at=0,
                              updated_at=0))  # fmt: skip
         await session.commit()
     await seed_chat(chat_db, messages, 'u0')
-    assert await Chats.update_chat_by_id('c', {'title': 'Renamed'}) is not None
+    assert (
+        await Chats.update_chat_by_id('c', {'title': 'Renamed', 'history': {'messages': messages, 'currentId': 'u0'}})
+        is not None
+    )
     chat, _ = await stored(chat_db)
     theirs, other_text, mine = chat['history']['messages']['u0']['files']
     assert theirs['file']['data']['content'] == 'x' * 900  # a clone's owner cannot read another user's file
@@ -835,7 +872,7 @@ async def test_saves_read_the_compaction_setting_first(small_limits, chat_db, mo
     await seed_chat(chat_db, chain(1, [10]), 'a0')
     await Chats.update_chat_by_id('c', {'title': 'T'})
     await Chats.upsert_message_to_chat_by_id_and_message_id('c', 'a0', {'content': 'x'})
-    assert refresh.await_count == 2
+    assert refresh.await_count == 1  # a title-only save never reads the message budget
 
 
 # Round-4 scenarios
@@ -914,7 +951,10 @@ async def test_an_unreadable_file_record_never_makes_a_chat_unsavable(small_limi
     async with chat_db() as session:
         await session.execute(text('DROP TABLE file'))  # the attachment check cannot run
         await session.commit()
-    assert await Chats.update_chat_by_id('c', {'title': 'Renamed'}) is not None
+    assert (
+        await Chats.update_chat_by_id('c', {'title': 'Renamed', 'history': {'messages': messages, 'currentId': 'u0'}})
+        is not None
+    )
     chat, _ = await stored(chat_db)
     assert chat['title'] == 'Renamed'
     assert chat['history']['messages']['u0']['files'][0]['file']['data']['content'] == 'x' * 900
@@ -968,10 +1008,10 @@ def test_replies_of_several_models_started_together_stay_running(small_limits):
 
 @pytest.mark.asyncio
 async def test_a_result_the_tool_loop_already_capped_is_not_cut_again(small_limits, monkeypatch):
-    monkeypatch.setattr(middleware, 'TOOL_RESULT_MAX_CHARS', env.TOOL_RESULT_MAX_CHARS)
-    monkeypatch.setattr(env, 'CHAT_MESSAGE_TOOL_OUTPUT_MAX_CHARS', 2 * env.TOOL_RESULT_MAX_CHARS)
+    monkeypatch.setattr(middleware.Config, 'get', AsyncMock(return_value=chat_bounds._limits().tool_result))
+    monkeypatch.setattr(env, 'CHAT_MESSAGE_TOOL_OUTPUT_MAX_CHARS', 2 * chat_bounds._limits().tool_result)
     capped, _, _ = await middleware.process_tool_result(None, 'query_rows', 'q' * 6_000, 'external')
-    assert len(capped) > env.TOOL_RESULT_MAX_CHARS  # its own note comes after the kept characters
+    assert len(capped) > chat_bounds._limits().tool_result  # its own note comes after the kept characters
 
     def with_results(count):
         message = tool_message('a', [0] * count)
@@ -984,4 +1024,4 @@ async def test_a_result_the_tool_loop_already_capped_is_not_cut_again(small_limi
     assert bound_message(one) is one
     assert bound_message(two) is two  # two capped results fill the message's limit, their notes included
     assert bound_message(three) is not three  # over it: cut as before
-    assert len(output_texts(bound_message(tool_message('b', [4_400])))[0]) <= env.TOOL_RESULT_MAX_CHARS
+    assert len(output_texts(bound_message(tool_message('b', [4_400])))[0]) <= chat_bounds._limits().tool_result

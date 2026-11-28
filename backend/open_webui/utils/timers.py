@@ -13,6 +13,7 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
+from open_webui.utils.machines import machine_id_of
 from open_webui.internal.db import get_async_db
 from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chats import Chat, ChatForm, Chats
@@ -100,8 +101,6 @@ async def create_timer(
     model_id = metadata.get('model_id') or (metadata.get('model') or {}).get('id')
     if not model_id:
         return 'Error: model context is required.'
-    if metadata.get('direct'):
-        return 'Error: timers are unavailable for direct connections.'
 
     chat_id = str(uuid4())
     user_message_id = str(uuid4())
@@ -113,7 +112,7 @@ async def create_timer(
         'skill_ids': copy.deepcopy(metadata.get('skill_ids') or []),
         'chat_context': copy.deepcopy(metadata.get('chat_context') or {}),
         'filter_ids': copy.deepcopy(metadata.get('filter_ids') or []),
-        'terminal_id': metadata.get('terminal_id'),
+        'machine_id': metadata.get('machine_id'),
         'features': copy.deepcopy(metadata.get('features') or {}),
         'files': copy.deepcopy(metadata.get('files') or []),
         'variables': copy.deepcopy(metadata.get('variables') or {}),
@@ -370,9 +369,7 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
                             return
                         parent = await db.get(Chat, parent_chat_id)
 
-                        parent_chat = copy.deepcopy(parent.chat or {})
-                        history = parent_chat.setdefault('history', {})
-                        messages = history.setdefault('messages', {})
+                        messages = await ChatMessages.get_messages_map_by_chat_id(parent_chat_id, db=db) or {}
                         done_assistants = [
                             message
                             for message in messages.values()
@@ -412,8 +409,10 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
                             if user_message_id not in children:
                                 children.append(user_message_id)
 
-                        parent.chat = parent_chat
-                        history['currentId'] = assistant_message_id
+                        if parent_id in messages:
+                            await ChatMessages.upsert_message(
+                                parent_id, parent_chat_id, timer.user_id, messages[parent_id], db=db
+                            )
                         parent.current_message_id = assistant_message_id
                         parent.updated_at = int(time.time())
                         timer_row = await db.get(Chat, timer_id)
@@ -478,8 +477,8 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
                 'variables': run.get('variables') or {},
                 'chat_variables': chat_context.get('chat_variables'),
             }
-            if run.get('terminal_id'):
-                form_data['terminal_id'] = run['terminal_id']
+            if machine_id_of(run):
+                form_data['machine_id'] = machine_id_of(run)
             request = Request(
                 {
                     'type': 'http',
@@ -586,13 +585,12 @@ async def _resolve_timer_dispatch_failure(
         parent = await db.get(Chat, parent_chat_id)
         if parent.user_id != timer.user_id:
             return []
-        parent_chat = copy.deepcopy(parent.chat or {})
-        saved = (parent_chat.get('history') or {}).get('messages', {}).get(assistant_message_id)
+        messages = await ChatMessages.get_messages_map_by_message_ids(parent_chat_id, [assistant_message_id], db=db)
+        saved = messages.get(assistant_message_id)
         if saved is None:
             raise RuntimeError('Published timer response is missing from the parent history')
         saved.update({'done': True, 'error': {'content': detail}})
         saved['meta'] = {**(saved.get('meta') or {}), 'response_ended_at': time.time()}
-        parent.chat = parent_chat
         parent.updated_at = int(time.time())
         timer.meta = {**current, 'status': 'error', 'timer_error': detail}
         timer.updated_at = int(time.time())

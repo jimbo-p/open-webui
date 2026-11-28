@@ -206,10 +206,15 @@ async def test_native_agent_receives_refreshed_system_instructions(monkeypatch):
 
     transport = SimpleNamespace(start=AsyncMock(), close=AsyncMock(), raise_if_failed=lambda: None)
     output = SimpleNamespace(state={}, items=[], flush=AsyncMock())
-    monkeypatch.setattr(runner.TerminalTransport, 'resolve', AsyncMock(return_value=transport))
+    monkeypatch.setattr(runner.MachineTransport, 'resolve', AsyncMock(return_value=transport))
     monkeypatch.setattr(runner, 'Output', lambda *args: output)
-    monkeypatch.setattr(runner, 'upload_files_to_terminal', AsyncMock())
-    monkeypatch.setattr(runner, 'PROVIDERS', {'test-provider': AsyncMock()})
+    monkeypatch.setattr(runner, 'upload_files_to_machine', AsyncMock())
+    monkeypatch.setattr(runner, 'provider_runner', lambda name: AsyncMock())
+    monkeypatch.setattr(
+        runner.Chats,
+        'get_accessible_chat_by_id',
+        AsyncMock(return_value=SimpleNamespace(id='saved-chat', user_id='pilot')),
+    )
     messages = request_messages(
         [
             {'role': 'system', 'content': 'Personal instructions\n\n' + OLD},
@@ -221,8 +226,8 @@ async def test_native_agent_receives_refreshed_system_instructions(monkeypatch):
         SimpleNamespace(),
         {'messages': messages},
         SimpleNamespace(id='pilot'),
-        {'chat_id': 'saved-chat', 'message_id': 'response', 'initial_terminal_cwd': '/tmp/test'},
-        {'agent': {'provider': 'test-provider', 'terminal_id': 'terminal', 'model': 'test-model'}},
+        {'chat_id': 'saved-chat', 'message_id': 'response', 'initial_machine_cwd': '/tmp/test'},
+        {'agent': {'provider': 'test-provider', 'machine_id': 'machine', 'model': 'test-model'}},
     )
     assert transport.start.await_args.args[1]['instructions'] == 'Personal instructions\n\n' + NEW
 
