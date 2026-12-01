@@ -4,6 +4,7 @@
 	import DOMPurify from 'dompurify';
 
 	import { config, user, recentChats, refreshRecentChats } from '$lib/stores';
+	import { models as modelList } from '$lib/stores';
 	import { onMount, getContext } from 'svelte';
 
 	import { blur, fade } from 'svelte/transition';
@@ -53,6 +54,9 @@
 	$: firstName = firstNameOf($user?.name);
 	$: showGreeting = !!firstName && !selectedModelDescription;
 	$: greeting = getGreeting((key, options) => $i18n.t(key, options), firstName);
+	// Oxy: the page is drawn before the model list arrives. Until it does, this block keeps its
+	// space but stays hidden, instead of showing the no-model page and then swapping it.
+	$: waitingForModels = $modelList === null;
 	// The model's own suggestions come first, then recent chats, then the default suggestions.
 	$: modelSuggestionPrompts =
 		resolveLocalizedModelPromptSuggestions(atSelectedModel, $i18n.language) ??
@@ -76,7 +80,7 @@
 </script>
 
 {#key mounted}
-	<div class="m-auto w-full max-w-[58rem] px-8 lg:px-20">
+	<div class="m-auto w-full max-w-[58rem] px-8 lg:px-20" class:invisible={waitingForModels}>
 		<div class="flex justify-start" class:hidden={showGreeting}>
 			<div class="flex -space-x-4 mb-0.5" in:fade={{ duration: 200 }}>
 				{#each models as model, modelIdx}

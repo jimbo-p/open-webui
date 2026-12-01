@@ -13,6 +13,7 @@
 	import { updateFolderById } from '$lib/apis/folders';
 
 	import { config, user, selectedFolder, recentChats, refreshRecentChats } from '$lib/stores';
+	import { models as modelList } from '$lib/stores';
 	import { sanitizeResponseContent, extractCurlyBraceWords } from '$lib/utils';
 	import {
 		resolveLocalizedModelDescription,
@@ -126,6 +127,10 @@
 	$: firstName = firstNameOf($user?.name);
 	$: showGreeting = !!firstName && !selectedModelDescription;
 	$: greeting = getGreeting((key, options) => $i18n.t(key, options), firstName);
+	// Oxy: the page is drawn before the model list arrives. Until it does, the heading and the list
+	// under the composer keep their space but stay hidden, instead of showing the no-model page and
+	// then swapping it for the model's own.
+	$: waitingForModels = $modelList === null;
 	// The model's own suggestions come first, then recent chats, then the default suggestions.
 	$: modelSuggestionPrompts =
 		resolveLocalizedModelPromptSuggestions(atSelectedModel, $i18n.language) ??
@@ -261,6 +266,7 @@
 	{:else}
 		<div
 			class="w-full shrink-0 text-3xl text-base-800 dark:text-base-100 text-center flex items-center gap-4"
+			class:invisible={waitingForModels}
 		>
 			<div class="w-full flex flex-col justify-center items-center">
 				{#if showGreeting}
@@ -391,7 +397,7 @@
 
 		<div class="mx-auto max-w-2xl mt-3" in:fade={{ duration: 200, delay: 200 }}>
 			<!-- Held at the height of either list, so the centred composer doesn't jump when it arrives. -->
-			<div class="mx-5 min-h-[10.5rem]">
+			<div class="mx-5 min-h-[10.5rem]" class:invisible={waitingForModels}>
 				{#if !$temporary}
 					<ContinueFolders />
 				{/if}
