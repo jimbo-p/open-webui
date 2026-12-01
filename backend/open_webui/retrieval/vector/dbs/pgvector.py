@@ -9,6 +9,7 @@ from open_webui.config import (
     PGVECTOR_INDEX_METHOD,
     PGVECTOR_INITIALIZE_MAX_VECTOR_LENGTH,
     PGVECTOR_ITERATIVE_SCAN,
+    PGVECTOR_MANAGE_SCHEMA,
     PGVECTOR_IVFFLAT_LISTS,
     PGVECTOR_PGCRYPTO,
     PGVECTOR_PGCRYPTO_KEY,
@@ -112,62 +113,115 @@ class PgvectorClient(VectorDBBase):
             self.session = scoped_session(SessionLocal)
 
         try:
-            # Ensure the pgvector extension is available
-            # Use a conditional check to avoid permission issues on Azure PostgreSQL
-            if PGVECTOR_CREATE_EXTENSION:
-                self.session.execute(
-                    text("""
-                    DO $$
-                    BEGIN
-                    IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN
-                        CREATE EXTENSION IF NOT EXISTS vector;
-                    END IF;
-                    END $$;
-                """)
-                )
-
-            if PGVECTOR_PGCRYPTO:
-                # Ensure the pgcrypto extension is available for encryption
-                # Use a conditional check to avoid permission issues on Azure PostgreSQL
-                self.session.execute(
-                    text("""
-                    DO $$
-                    BEGIN
-                       IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgcrypto') THEN
-                          CREATE EXTENSION IF NOT EXISTS pgcrypto;
-                       END IF;
-                    END $$;
-                """)
-                )
-
-                if not PGVECTOR_PGCRYPTO_KEY:
-                    raise ValueError('PGVECTOR_PGCRYPTO_KEY must be set when PGVECTOR_PGCRYPTO is enabled.')
-
-            # Check vector length consistency
-            self.check_vector_length()
-
-            # Create the tables if they do not exist
-            # Base.metadata.create_all requires a bind (engine or connection)
-            # Get the connection from the session
-            connection = self.session.connection()
-            Base.metadata.create_all(bind=connection)
-
             index_method, index_options = self._vector_index_configuration()
-            self._ensure_vector_index(index_method, index_options)
-            self._ensure_text_search_index()
+            if PGVECTOR_MANAGE_SCHEMA:
+                self._initialize_schema(index_method, index_options)
+            else:
+                self._verify_schema(index_method)
             self.iterative_scan_sql = self._iterative_scan_setting(index_method)
-
-            self.session.execute(
-                text(
-                    'CREATE INDEX IF NOT EXISTS idx_document_chunk_collection_name ON document_chunk (collection_name);'
-                )
-            )
             self.session.commit()
             log.info('Initialization complete.')
         except Exception as e:
             self.session.rollback()
             log.exception(f'Error during initialization: {e}')
             raise
+
+    def _initialize_schema(self, index_method: str, index_options: str) -> None:
+        # Ensure the pgvector extension is available
+        # Use a conditional check to avoid permission issues on Azure PostgreSQL
+        if PGVECTOR_CREATE_EXTENSION:
+            self.session.execute(
+                text("""
+                DO $$
+                BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN
+                    CREATE EXTENSION IF NOT EXISTS vector;
+                END IF;
+                END $$;
+            """)
+            )
+
+        if PGVECTOR_PGCRYPTO:
+            # Ensure the pgcrypto extension is available for encryption
+            # Use a conditional check to avoid permission issues on Azure PostgreSQL
+            self.session.execute(
+                text("""
+                DO $$
+                BEGIN
+                   IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgcrypto') THEN
+                      CREATE EXTENSION IF NOT EXISTS pgcrypto;
+                   END IF;
+                END $$;
+            """)
+            )
+
+            if not PGVECTOR_PGCRYPTO_KEY:
+                raise ValueError('PGVECTOR_PGCRYPTO_KEY must be set when PGVECTOR_PGCRYPTO is enabled.')
+
+        # Check vector length consistency
+        self.check_vector_length()
+
+        # Create the tables if they do not exist
+        # Base.metadata.create_all requires a bind (engine or connection)
+        # Get the connection from the session
+        connection = self.session.connection()
+        Base.metadata.create_all(bind=connection)
+
+        self._ensure_vector_index(index_method, index_options)
+        self._ensure_text_search_index()
+
+        self.session.execute(
+            text(
+                'CREATE INDEX IF NOT EXISTS idx_document_chunk_collection_name ON document_chunk (collection_name);'
+            )
+        )
+
+    def _verify_schema(self, index_method: str) -> None:
+        extensions = set(self.session.scalars(text("SELECT extname FROM pg_catalog.pg_extension")))
+        required = {'vector', 'pgcrypto'} if PGVECTOR_PGCRYPTO else {'vector'}
+        missing = required - extensions
+        if missing:
+            raise RuntimeError(f"Missing required PostgreSQL extension(s): {', '.join(sorted(missing))}.")
+
+        self.check_vector_length(require_existing=True)
+        rows = self.session.execute(
+            text("""
+                SELECT idx.relname, method.amname, col.attname, op.opcname,
+                       pg_catalog.pg_get_expr(i.indexprs, i.indrelid) AS expression
+                FROM pg_catalog.pg_index i
+                JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
+                JOIN pg_catalog.pg_am method ON method.oid = idx.relam
+                JOIN pg_catalog.pg_opclass op ON op.oid = i.indclass[0]
+                LEFT JOIN pg_catalog.pg_attribute col
+                  ON col.attrelid = i.indrelid AND col.attnum = i.indkey[0]
+                WHERE i.indrelid = pg_catalog.to_regclass('document_chunk')
+                  AND i.indisvalid AND i.indisready AND i.indpred IS NULL AND i.indnkeyatts = 1
+            """)
+        )
+        indexes = {
+            name: (method, column_name, opclass, expression)
+            for name, method, column_name, opclass, expression in rows
+        }
+        vector_index = indexes.get('idx_document_chunk_vector')
+        if not vector_index or vector_index[:3] != (index_method, 'vector', VECTOR_OPCLASS):
+            raise RuntimeError(
+                f'Missing or incompatible idx_document_chunk_vector; expected {index_method} on vector {VECTOR_OPCLASS}.'
+            )
+        collection_index = indexes.get('idx_document_chunk_collection_name')
+        if not collection_index or collection_index[:2] != ('btree', 'collection_name'):
+            raise RuntimeError(
+                'Missing or incompatible idx_document_chunk_collection_name; expected btree on collection_name.'
+            )
+        if not PGVECTOR_PGCRYPTO:
+            text_index = indexes.get('idx_document_chunk_text_search')
+            # Existing English-language indexes and the initializer's simple dictionary are both supported.
+            expressions = {
+                f"to_tsvector('{config}'::regconfig, COALESCE(text, ''::text))" for config in ('simple', 'english')
+            }
+            if not text_index or text_index[:3] != ('gin', None, 'tsvector_ops') or text_index[3] not in expressions:
+                raise RuntimeError(
+                    'Missing or incompatible idx_document_chunk_text_search; expected a GIN text search index on text.'
+                )
 
     @staticmethod
     def _extract_index_method(index_def: Optional[str]) -> Optional[str]:
@@ -287,7 +341,7 @@ class PgvectorClient(VectorDBBase):
         )
         log.info("Ensured text search index 'idx_document_chunk_text_search'.")
 
-    def check_vector_length(self) -> None:
+    def check_vector_length(self, require_existing: bool = False) -> None:
         """
         Check if the VECTOR_LENGTH matches the existing vector column dimension in the database.
         Raises an exception if there is a mismatch.
@@ -295,9 +349,11 @@ class PgvectorClient(VectorDBBase):
         metadata = MetaData()
         try:
             # Attempt to reflect the 'document_chunk' table
-            document_chunk_table = Table('document_chunk', metadata, autoload_with=self.session.bind)
-        except NoSuchTableError:
-            # Table does not exist; no action needed
+            bind = self.session.connection() if require_existing else self.session.bind
+            document_chunk_table = Table('document_chunk', metadata, autoload_with=bind)
+        except NoSuchTableError as exc:
+            if require_existing:
+                raise RuntimeError('Missing required pgvector table document_chunk.') from exc
             return
 
         # Proceed to check the vector column
@@ -313,7 +369,7 @@ class PgvectorClient(VectorDBBase):
                 )
 
             db_vector_length = getattr(vector_type, 'dim', None)
-            if db_vector_length is not None and db_vector_length != VECTOR_LENGTH:
+            if (require_existing or db_vector_length is not None) and db_vector_length != VECTOR_LENGTH:
                 raise Exception(
                     f'VECTOR_LENGTH {VECTOR_LENGTH} does not match existing vector column dimension {db_vector_length}. '
                     'Cannot change vector size after initialization without migrating the data.'
