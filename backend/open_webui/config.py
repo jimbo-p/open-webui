@@ -641,6 +641,7 @@ if PGVECTOR_INITIALIZE_MAX_VECTOR_LENGTH > 2000 and not PGVECTOR_USE_HALFVEC:
         'type required for high-dimensional embeddings.'
     )
 
+PGVECTOR_MANAGE_SCHEMA = os.getenv('PGVECTOR_MANAGE_SCHEMA', 'true').lower() == 'true'
 PGVECTOR_CREATE_EXTENSION = os.getenv('PGVECTOR_CREATE_EXTENSION', 'true').lower() == 'true'
 PGVECTOR_PGCRYPTO = os.getenv('PGVECTOR_PGCRYPTO', 'false').lower() == 'true'
 PGVECTOR_PGCRYPTO_KEY = os.getenv('PGVECTOR_PGCRYPTO_KEY', None)
