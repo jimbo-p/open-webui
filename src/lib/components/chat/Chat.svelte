@@ -4576,6 +4576,12 @@
 	let mainChatActive = false;
 	let mainChatStyle = '';
 	let mainChatGroupId = '';
+	// Oxy: the tab bar mounts with an empty layout and adds this chat to it a moment later. A chat
+	// that is not in the layout yet stays on screen, as it does while its layout loads. Hiding it
+	// for that moment took the cursor out of the message box in browsers that drop focus from a
+	// hidden element. A folder still waits for its layout.
+	$: mainChatHidden =
+		fullWidthTabs && !mainChatActive && (mainChatGroupId !== '' || !!$selectedFolder);
 	export let tabTitleEditor: import('svelte').Snippet | undefined = undefined;
 	let editingTitle = false;
 	let titleDraft = '';
@@ -6373,7 +6379,7 @@
 		<div class="relative w-full h-full min-h-0 flex">
 			<div
 				class="h-full flex relative max-w-full min-w-0 min-h-0 flex-1 flex-col col-start-1 row-start-2"
-				class:hidden={fullWidthTabs && !mainChatActive}
+				class:hidden={mainChatHidden}
 				style={fullWidthTabs ? mainChatStyle : undefined}
 				data-main-chat-pane
 				data-chat-id={$chatId}
