@@ -15,6 +15,7 @@ This release integrates official Open WebUI 0.13.5 at `926f826eaef6179c092a936ee
 | Managed tools and credentials | Preserve request-local tool lookup, credential-owner and delegated identity checks, request timeouts and scoped retry behavior. Use native machine/Tether interfaces. |
 | Personal memory | Retain the owner-scoped managed prompt section and native-agent instructions. |
 | Model settings and chat input | Preserve sparse category overrides, cached defaults before submit, duplicate-submit protection, Escape behavior, hidden model Skills picker and accurate compressed-image MIME. Keep native model categories and contributor-facing UI changes. |
+| Signed-out tabs | A tab signed out from another tab opens the sign-in page instead of reconnecting its socket in a loop. After a server-side drop the page reconnects at once, then at most once every five seconds. A tab whose own session has run out takes over a newer session of the same user instead of signing it out. Official 0.13.5 and `dev` at `69d1a8890` have neither; retire when upstream covers them. |
 | Corporate trust and runtime | Retain the fork's CA bundle, relevant build options and release regressions. Use the tagged upstream dependency lock and standard Dockerfile stages. |
 
 ## Database compatibility
