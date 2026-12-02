@@ -151,6 +151,8 @@
 
 	const BREAKPOINT = 768;
 	const DISCONNECT_TOAST_DELAY_MS = 2000;
+	const SERVER_DROP_RECONNECT_MS = 5000;
+	let nextServerDropReconnectAt = 0;
 	const RECENT_RESUME_GRACE_MS = 8000;
 	const RESUME_DISCONNECT_REASONS = new Set(['ping timeout', 'transport close', 'transport error']);
 
@@ -291,7 +293,23 @@
 			}
 
 			if (reason === 'io server disconnect') {
-				_socket.connect();
+				// The server drops a connection whose sign-in it no longer accepts. A tab signed out
+				// from another tab has no token left, so each new connection is dropped again at once.
+				// It has no session of its own to sign out: drop the signed-in state and the app
+				// layout opens the sign-in page.
+				if ($user && !localStorage.token) {
+					user.set(null);
+					toast.error($i18n.t('Session expired. Please sign in again.'));
+				}
+
+				// Reconnect at once the first time, then at most once every five seconds.
+				const wait = Math.max(nextServerDropReconnectAt - Date.now(), 0);
+				nextServerDropReconnectAt = Date.now() + wait + SERVER_DROP_RECONNECT_MS;
+				if (wait) {
+					setTimeout(() => _socket.connect(), wait);
+				} else {
+					_socket.connect();
+				}
 			}
 
 			if (details) {
@@ -819,6 +837,21 @@
 			.catch(() => false);
 	};
 
+	// True when another tab has signed the same person in again since this tab loaded. Signing out
+	// here would end that newer session for every tab, so this tab takes it over instead.
+	const adoptNewerSession = async () => {
+		const token = localStorage.token;
+		if (!token || token === $user?.token) {
+			return false;
+		}
+		const sessionUser = await getSessionUser(token).catch(() => null);
+		if (!sessionUser || sessionUser.id !== $user?.id) {
+			return false;
+		}
+		await user.set(sessionUser);
+		return true;
+	};
+
 	const checkTokenExpiry = async () => {
 		const exp = $user?.expires_at; // token expiry time in unix timestamp
 		const now = Math.floor(Date.now() / 1000); // current time in unix timestamp
@@ -836,6 +869,7 @@
 					return;
 				}
 			}
+			if (await adoptNewerSession()) return;
 			clearExpiredSession();
 		}
 	};
