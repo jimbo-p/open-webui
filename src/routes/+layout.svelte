@@ -306,7 +306,12 @@
 				const wait = Math.max(nextServerDropReconnectAt - Date.now(), 0);
 				nextServerDropReconnectAt = Date.now() + wait + SERVER_DROP_RECONNECT_MS;
 				if (wait) {
-					setTimeout(() => _socket.connect(), wait);
+					// The wait is deliberate: warn about a lost connection only if the reconnect fails.
+					clearDisconnectToastTimer();
+					setTimeout(() => {
+						_socket.connect();
+						scheduleDisconnectToast();
+					}, wait);
 				} else {
 					_socket.connect();
 				}
