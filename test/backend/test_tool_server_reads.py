@@ -42,6 +42,8 @@ async def test_requests_without_tool_servers_do_not_read_the_registry(monkeypatc
     monkeypatch.setattr(tool_utils, 'get_tool_servers', get_servers)
     monkeypatch.setattr(tool_utils.Groups, 'get_groups_by_member_id', AsyncMock(return_value=[]))
     monkeypatch.setattr(tool_utils.Tools, 'get_tools_by_ids', AsyncMock(return_value={}))
+    monkeypatch.setattr(tool_utils, 'sync_tool_sandbox_engine', AsyncMock())
+    monkeypatch.setattr(tool_utils.AccessGrants, 'get_accessible_resource_ids', AsyncMock(return_value=set()))
     user = SimpleNamespace(id='user-1', role='user')
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()), state=SimpleNamespace())
     assert await tool_utils.get_tools(request, ['local_tool'], user, {}) == {}

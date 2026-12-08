@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-import random
 import re
 import time
 from datetime import datetime, timezone
@@ -18,7 +17,7 @@ from open_webui.internal.db import get_async_db
 from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chats import Chat, ChatForm, Chats
 from open_webui.models.users import UserModel, Users
-from open_webui.tasks import has_active_tasks
+from open_webui.runs import has_active_runs
 from open_webui.utils.auth import VERIFIED_USER_ROLES
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_message_list
@@ -185,7 +184,7 @@ async def claim_due_timers(now_ns: int, limit: int = 10) -> list[tuple[str, str]
                 )
                 .label('parent_position'),
             )
-            .where(Chat.timer_at <= now_ns, Chat.meta['status'].as_string() == 'pending')
+            .where(Chat.timer_at <= now_ns, Chat.meta['status'].as_string().in_(['pending', 'running']))
             .subquery()
         )
         stmt = (
@@ -206,7 +205,7 @@ async def claim_due_timers(now_ns: int, limit: int = 10) -> list[tuple[str, str]
                 .where(
                     Chat.id == row.id,
                     Chat.timer_at <= now_ns,
-                    Chat.meta['status'].as_string() == 'pending',
+                    Chat.meta['status'].as_string().in_(['pending', 'running']),
                 )
                 .values(
                     meta={
@@ -215,7 +214,7 @@ async def claim_due_timers(now_ns: int, limit: int = 10) -> list[tuple[str, str]
                         'timer_started_at': now_ns,
                         'timer_claim_id': claim_id,
                     },
-                    timer_at=None,
+                    timer_at=now_ns + _TIME_UNITS_NS['m'],
                     updated_at=int(time.time()),
                 )
             )
@@ -236,7 +235,7 @@ async def rearm_due_timer(timer_id: str, claim_id: str | None) -> None:
         if row is None:
             return
         meta = row.meta or {}
-        next_attempt = time.time_ns() + int(random.uniform(1, 3) * 1_000_000_000)
+        next_attempt = time.time_ns()  # Queue behind work that is already overdue.
         condition = [Chat.id == timer_id, Chat.meta['status'].as_string() == 'running']
         if claim_id is not None:
             condition.append(Chat.meta['timer_claim_id'].as_string() == claim_id)
@@ -245,7 +244,7 @@ async def rearm_due_timer(timer_id: str, claim_id: str | None) -> None:
             .where(*condition)
             .values(
                 meta={**meta, 'status': 'pending', 'timer_claim_id': None, 'timer_started_at': None},
-                timer_at=max(meta.get('timer_at') or 0, next_attempt),
+                timer_at=next_attempt,
                 updated_at=int(time.time()),
             )
         )
@@ -266,7 +265,8 @@ async def cancel_timers_for_chat(
             .where(Chat.timer_at.isnot(None))
             .where(Chat.user_id == user_id)
             .where(Chat.meta['parent_chat_id'].as_string() == parent_chat_id)
-            .where(Chat.meta['status'].as_string() == 'pending')
+            .where(Chat.meta['status'].as_string().in_(['pending', 'running']))
+            .with_for_update()
         )
         now_ns = int(time.time_ns())
         for row in result.scalars().all():
@@ -338,7 +338,7 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
         try:
             try:
                 parent_lock = _parent_locks.setdefault(parent_chat_id, asyncio.Lock())
-                if parent_lock.locked() or await has_active_tasks(app.state.redis, parent_chat_id):
+                if parent_lock.locked() or await has_active_runs(app.state.redis, parent_chat_id):
                     await rearm_due_timer(timer_id, claim_id)
                     return
                 async with parent_lock:
@@ -358,7 +358,7 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
                                 timer_id, 'error', claim_id=claim_id, timer_error='parent chat no longer exists'
                             )
                             return
-                        if await has_active_tasks(app.state.redis, parent_chat_id):
+                        if await has_active_runs(app.state.redis, parent_chat_id):
                             raise _TimerParentBusy
                         # Recheck the claim under lock before publishing anything to the parent.
                         timer_row = await db.get(Chat, timer_id, with_for_update=True)
@@ -423,6 +423,7 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
                                 'timer_completed_at': int(time.time_ns()),
                                 'timer_response_message_id': assistant_message_id,
                             }
+                            timer_row.timer_at = None
                             timer_row.updated_at = int(time.time())
                         await ChatMessages.upsert_message(
                             user_message_id, parent_chat_id, timer.user_id, user_message, db=db
@@ -497,7 +498,7 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
             request.state.enable_api_keys = False
             request.state.chat_context = chat_context
             response = await app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
-            return response.get('task_ids', []) if isinstance(response, dict) else []
+            return response.get('run_ids', []) if isinstance(response, dict) else []
         except (asyncio.CancelledError, Exception) as exc:
             log.exception('Timer %s dispatch interrupted', timer_id)
             detail = (
@@ -530,7 +531,7 @@ async def _resolve_timer_dispatch_failure(
 ) -> list[str]:
     """Requeue unpublished work or visibly fail its saved turn; never replay it."""
     from open_webui.socket.main import sio
-    from open_webui.tasks import tasks
+    from open_webui.runs import runs
 
     async with get_async_db() as db:
         result = await db.execute(select(Chat.meta).where(Chat.id == timer_id))
@@ -543,12 +544,12 @@ async def _resolve_timer_dispatch_failure(
     if meta.get('status') != 'completed' or meta.get('timer_response_message_id') != assistant_message_id:
         return []
 
-    # main records the task ID before starting the local response. If setup raised
+    # main records the run ID before starting the local response. If setup raised
     # after that handoff, preserve the response and keep its scheduler capacity.
     message = await ChatMessages.get_message_by_id(f'{parent_chat_id}-{assistant_message_id}')
-    task_id = (message.meta or {}).get('task_id') if message else None
-    if task_id in tasks:
-        return [task_id]
+    run_id = (message.meta or {}).get('run_id') if message else None
+    if run_id in runs:
+        return [run_id]
     if message and message.done is True:
         return []
 
@@ -577,9 +578,9 @@ async def _resolve_timer_dispatch_failure(
         ):
             return []
         message = await ChatMessages.get_message_by_id(f'{parent_chat_id}-{assistant_message_id}', db=db)
-        task_id = (message.meta or {}).get('task_id') if message else None
-        if task_id in tasks:
-            return [task_id]
+        run_id = (message.meta or {}).get('run_id') if message else None
+        if run_id in runs:
+            return [run_id]
         if message and message.done is True:
             return []
         parent = await db.get(Chat, parent_chat_id)
@@ -634,7 +635,7 @@ async def _set_timer_state(
         changed = await db.execute(
             update(Chat)
             .where(*condition)
-            .values(meta={**meta, 'status': status, **fields}, updated_at=int(time.time()))
+            .values(meta={**meta, 'status': status, **fields}, timer_at=None, updated_at=int(time.time()))
         )
         await db.commit()
         return bool(changed.rowcount)

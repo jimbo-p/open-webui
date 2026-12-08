@@ -30,6 +30,10 @@ def schema(monkeypatch):
         'idx_document_chunk_collection_name': ('btree', 'collection_name', 'text_ops', None),
         'idx_document_chunk_text_search': ('gin', None, 'tsvector_ops', "to_tsvector('simple'::regconfig, COALESCE(text, ''::text))"),
     }
+    metadata_indexes = [
+        ('existing_' + key, 'btree', 'collection_name', 'text_ops', f"(vmetadata ->> '{key}'::text)", 2)
+        for key in ('file_id', 'hash')
+    ]
     statements = []
     session.scalars.return_value = ['vector']
 
@@ -37,13 +41,13 @@ def schema(monkeypatch):
         query = str(stmt).strip()
         statements.append(query)
         if 'FROM pg_catalog.pg_index' in query:
-            return [(name, *values) for name, values in indexes.items()]
+            return [(name, *values, 1) for name, values in indexes.items()] + metadata_indexes
         if 'SELECT extversion' in query:
             return Mock(scalar=lambda: '0.8.3')
         return Mock(scalar=lambda: None)
 
     session.execute.side_effect = execute
-    return SimpleNamespace(table=table, indexes=indexes, session=session, create_all=create_all, statements=statements)
+    return SimpleNamespace(metadata_indexes=metadata_indexes, table=table, indexes=indexes, session=session, create_all=create_all, statements=statements)
 
 
 @pytest.mark.parametrize('language', ['simple', 'english'])
@@ -96,3 +100,9 @@ def test_managed_schema_still_initializes(schema, monkeypatch):
     for name in schema.indexes:
         assert any(f'CREATE INDEX IF NOT EXISTS {name}' in sql for sql in schema.statements)
     schema.session.commit.assert_called_once()
+
+def test_missing_metadata_index_requires_operator(schema):
+    schema.metadata_indexes.pop()
+    with pytest.raises(RuntimeError, match='hash metadata index'):
+        pg.PgvectorClient()
+    schema.create_all.assert_not_called()

@@ -1,20 +1,4 @@
-"""Fork-only: a linear-time MarkdownHeaderTextSplitter for document ingestion.
-
-Ingestion splits text in a worker thread of the serving process, so any step that
-holds the GIL for long, or grows quadratically, starves the event loop and the task
-fails its health check. langchain-text-splitters 1.1.2 (pinned in requirements.txt)
-has two such steps in MarkdownHeaderTextSplitter:
-
-- aggregate_lines_to_chunks grows each chunk with ``+=`` on a dict value, which
-  copies the whole chunk for every blank-line block (quadratic in blocks);
-- split_text splits the whole text in one call and filters non-printable characters
-  with one C-level join per line, which holds the GIL for seconds on one long line.
-
-This subclass returns the same Documents as upstream for the same settings. Its
-split_text is a copy of upstream 1.1.2 with only the line iteration and the
-printable filter replaced by bounded steps. test/backend/test_ingest_freeze.py
-compares it with the installed upstream class; re-diff when upgrading the library.
-"""
+"""Bound long-line filtering while preserving upstream paragraph boundaries."""
 
 from collections.abc import Iterator
 
@@ -50,34 +34,24 @@ def keep_printable(text: str) -> str:
 
 
 class LinearMarkdownHeaderTextSplitter(MarkdownHeaderTextSplitter):
-    """MarkdownHeaderTextSplitter with the same output, in linear time and bounded GIL holds."""
-
+    # langchain grows chunks with string +=, quadratic on large documents.
     def aggregate_lines_to_chunks(self, lines: list[dict]) -> list[Document]:
-        # Same rules as upstream 1.1.2, but each chunk collects its parts and is joined once.
-        # The last line of '  \n'.join(parts) is the last line of parts[-1].
-        parts: list[list[str]] = []
-        metadatas: list[dict[str, str]] = []
+        chunks = []
         for line in lines:
-            if metadatas and metadatas[-1] == line['metadata']:
-                parts[-1].append(line['content'])
+            if chunks and chunks[-1]['metadata'] == line['metadata']:
+                chunks[-1]['contents'].append(line['content'])
             elif (
-                metadatas
-                and metadatas[-1] != line['metadata']
-                and len(metadatas[-1]) < len(line['metadata'])
-                # upstream: content.split('\n')[-1][0] == '#', IndexError included
-                and parts[-1][-1][parts[-1][-1].rfind('\n') + 1] == '#'
+                chunks
+                and len(chunks[-1]['metadata']) < len(line['metadata'])
+                and chunks[-1]['contents'][-1].split('\n')[-1][0] == '#'
                 and not self.strip_headers
             ):
-                parts[-1].append(line['content'])
-                metadatas[-1] = line['metadata']
+                chunks[-1]['contents'].append(line['content'])
+                chunks[-1]['metadata'] = line['metadata']
             else:
-                parts.append([line['content']])
-                metadatas.append(line['metadata'])
+                chunks.append({'contents': [line['content']], 'metadata': line['metadata']})
 
-        return [
-            Document(page_content='  \n'.join(chunk_parts), metadata=metadata)
-            for chunk_parts, metadata in zip(parts, metadatas)
-        ]
+        return [Document(page_content='\n\n'.join(chunk['contents']), metadata=chunk['metadata']) for chunk in chunks]
 
     def split_text(self, text: str) -> list[Document]:
         # Copy of langchain-text-splitters 1.1.2 MarkdownHeaderTextSplitter.split_text.

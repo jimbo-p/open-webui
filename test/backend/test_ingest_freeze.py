@@ -123,6 +123,11 @@ def test_line_and_printable_helpers_match_builtins(monkeypatch, step):
         assert keep_printable(text) == ''.join(filter(str.isprintable, text))
 
 
+class ReferenceMarkdownSplitter(MarkdownHeaderTextSplitter):
+    # Exercise stock line parsing with the release's paragraph-preserving aggregation.
+    aggregate_lines_to_chunks = LinearMarkdownHeaderTextSplitter.aggregate_lines_to_chunks
+
+
 @pytest.mark.parametrize('step', [3, 17, markdown_splitter.STEP_CHARS])
 @pytest.mark.parametrize(
     'settings',
@@ -136,7 +141,7 @@ def test_line_and_printable_helpers_match_builtins(monkeypatch, step):
 def test_markdown_splitter_matches_langchain(monkeypatch, step, settings):
     monkeypatch.setattr(markdown_splitter, 'STEP_CHARS', step)
     headers = HEADERS + ([('**', 'Bold 1'), ('***', 'Bold 2')] if 'custom_header_patterns' in settings else [])
-    upstream = MarkdownHeaderTextSplitter(headers_to_split_on=headers, **settings)
+    upstream = ReferenceMarkdownSplitter(headers_to_split_on=headers, **settings)
     linear = LinearMarkdownHeaderTextSplitter(headers_to_split_on=headers, **settings)
     rng = random.Random(f'{step}-{sorted(settings)}')
     for text in FIXED_TEXTS + [random_markdown(rng) for _ in range(400)]:
@@ -176,7 +181,7 @@ def test_markdown_split_is_linear_in_blocks():
     start = time.monotonic()
     chunks = LinearMarkdownHeaderTextSplitter(headers_to_split_on=HEADERS, strip_headers=False).split_text(text)
     assert time.monotonic() - start < 6.0
-    assert [chunk.page_content for chunk in chunks] == [text.replace('\n\n', '  \n')]
+    assert [chunk.page_content for chunk in chunks] == [text]
 
 
 def test_markdown_split_of_one_long_line_releases_the_gil():
@@ -277,7 +282,7 @@ async def test_save_docs_chunks_match_the_upstream_pipeline(monkeypatch, split_o
         encoding = tiktoken.get_encoding(str(config['rag.tiktoken_encoding_name']))
         return lambda text: len(encoding.encode(text, disallowed_special=retrieval.TIKTOKEN_DISALLOWED_SPECIAL))
 
-    monkeypatch.setattr(retrieval, 'LinearMarkdownHeaderTextSplitter', MarkdownHeaderTextSplitter)
+    monkeypatch.setattr(retrieval, 'LinearMarkdownHeaderTextSplitter', ReferenceMarkdownSplitter)
     monkeypatch.setattr(retrieval, 'NumpyTokenTextSplitter', OldTokenTextSplitter)
     monkeypatch.setattr(retrieval, 'get_splitter_length_function', old_length_function)
     assert await retrieval.save_docs_to_vector_db(request, docs, 'c', prod_like_config()) is True
@@ -361,9 +366,9 @@ async def test_status_without_stream_and_access_checks(status_router):
     admin = SimpleNamespace(id='admin', role='admin')
     other = SimpleNamespace(id='other', role='user')
 
-    assert await status_router.router.get_file_process_status('f', stream=False, user=owner) == {'status': 'pending'}
+    assert await status_router.router.get_file_process_status('f', stream=False, user=owner) == {'status': 'pending', 'error': None}
     get_status.return_value = status(state='completed')
-    assert await status_router.router.get_file_process_status('f', stream=False, user=admin) == {'status': 'completed'}
+    assert await status_router.router.get_file_process_status('f', stream=False, user=admin) == {'status': 'completed', 'error': None}
     status_router.access.assert_not_called()
 
     with pytest.raises(HTTPException) as denied:
@@ -372,7 +377,7 @@ async def test_status_without_stream_and_access_checks(status_router):
     status_router.access.assert_awaited_once_with('f', 'read', other)
 
     status_router.access.return_value = True
-    assert await status_router.router.get_file_process_status('f', stream=False, user=other) == {'status': 'completed'}
+    assert await status_router.router.get_file_process_status('f', stream=False, user=other) == {'status': 'completed', 'error': None}
 
     get_status.return_value = None
     with pytest.raises(HTTPException) as missing:

@@ -112,8 +112,8 @@ def chat(monkeypatch):
     monkeypatch.setattr(middleware, 'split_messages', split)
     monkeypatch.setattr(context_compaction, '_generate_summary', summarize)
 
-    state.memory = SimpleNamespace(id='mem-1', type='user', path=None, updated_at=0, content='Prefers SI units.')
-    monkeypatch.setattr(memory.Memories, 'get_memories_by_user_id', AsyncMock(return_value=[state.memory]))
+    state.memory = SimpleNamespace(id='mem-1', type='user', folder_id=None, path=None, updated_at=0, content='Prefers SI units.')
+    monkeypatch.setattr(memory.Memories, 'get_chat_memories', AsyncMock(return_value=[state.memory]))
     monkeypatch.setattr(memory, 'has_permission', AsyncMock(return_value=True))
     monkeypatch.setattr(memories_router, 'query_memory', AsyncMock(return_value=None))
 
