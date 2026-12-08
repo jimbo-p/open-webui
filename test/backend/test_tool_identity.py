@@ -27,6 +27,7 @@ def identity(monkeypatch):
     monkeypatch.setattr(auth.Users, 'get_user_by_id', AsyncMock(return_value=user))
     monkeypatch.setattr(auth.Users, 'get_user_by_api_key', AsyncMock(return_value=user))
     monkeypatch.setattr(auth.Users, 'update_last_active_by_id', AsyncMock())
+    monkeypatch.setattr(auth.Auths, 'get_auth_user_session', AsyncMock(return_value=(record, user, None)))
     monkeypatch.setattr(auth.Auths, 'get_auth_by_id', AsyncMock(return_value=record))
     monkeypatch.setattr(auth.Config, 'get_many', AsyncMock(side_effect=lambda *keys: config))
     monkeypatch.setattr(auth, 'has_permission', AsyncMock(return_value=True))
@@ -182,12 +183,15 @@ async def test_legacy_verification_context_preserves_null_stamp_and_absent_linea
 async def test_verification_context_does_not_refresh_a_stamp_revoked_after_authentication(identity, monkeypatch):
     credential = token()
 
-    async def resolve_user(user_id):
+    original = auth.get_token_user
+
+    async def resolve_user(*args, **kwargs):
+        user = await original(*args, **kwargs)
         # Account-wide revocation races with the remainder of this request.
         identity[2].session_stamp = 'revoked-after-validation'
-        return identity[1]
+        return user
 
-    monkeypatch.setattr(auth.Users, 'get_user_by_id', resolve_user)
+    monkeypatch.setattr(auth, 'get_token_user', resolve_user)
     response = await request(identity, credential, include_context=True)
 
     assert response.status_code == 200, response.text
@@ -268,3 +272,12 @@ async def test_verification_context_preserves_fractional_numeric_dates(identity)
     assert response.json()['verification_context']['claims'] == {
         key: value for key, value in source.items() if key != 'id'
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('context', [False, True])
+async def test_tunnel_cannot_delegate_its_owner(identity, context):
+    request = SimpleNamespace(state=SimpleNamespace(auth_type='tunnel'))
+    with pytest.raises(auths.HTTPException) as rejected:
+        await auths.verify_identity(request, context, identity[1])
+    assert rejected.value.status_code == 403

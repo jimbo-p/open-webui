@@ -162,7 +162,7 @@ def test_follow_up_parser_rejects_non_strings_and_deduplicates_suggestions():
 @pytest.mark.asyncio
 async def test_native_tool_checkpoint_survives_incremental_stream_persistence():
     from fakeredis.aioredis import FakeRedis
-    from open_webui import tasks
+    from open_webui import runs as tasks
 
     redis = FakeRedis(decode_responses=True)
     output = [
@@ -172,7 +172,7 @@ async def test_native_tool_checkpoint_survives_incremental_stream_persistence():
         {'type': 'function_call_output', 'call_id': 'kept', 'output': 'Current result'},
         {'type': 'open_webui:context_compaction', 'call_id': 'kept', 'summary': 'Earlier findings'},
     ]
-    await tasks.redis_save_task(redis, 'checkpoint-task', 'checkpoint-chat')
+    await tasks.redis_save_run(redis, 'checkpoint-task', 'checkpoint-chat')
     try:
         for content in ('The answer', 'The answer is ready.'):
             reply = {'type': 'message', 'content': [{'type': 'output_text', 'text': content}]}
@@ -185,7 +185,7 @@ async def test_native_tool_checkpoint_survives_incremental_stream_persistence():
         assert kept[-1]['output'] == output[2:4] + [reply]
         assert saved['output'] == output + [reply]
     finally:
-        await tasks.cleanup_task(redis, 'checkpoint-task', 'checkpoint-chat')
+        await tasks.cleanup_run(redis, 'checkpoint-task', 'checkpoint-chat')
         await redis.aclose()
 
 
@@ -194,7 +194,7 @@ async def test_native_dispatch_history_survives_incremental_stream_persistence()
     import json
 
     from fakeredis.aioredis import FakeRedis
-    from open_webui import tasks
+    from open_webui import runs as tasks
     from open_webui.utils.misc import convert_output_to_messages
     from open_webui.utils.tool_search import resolve_tool_call
 
@@ -221,7 +221,7 @@ async def test_native_dispatch_history_survives_incremental_stream_persistence()
         }
     ]
     redis = FakeRedis(decode_responses=True)
-    await tasks.redis_save_task(redis, 'dispatch-task', 'dispatch-chat')
+    await tasks.redis_save_run(redis, 'dispatch-task', 'dispatch-chat')
     try:
         await tasks.save_response_stream(redis, 'dispatch-task', 'dispatch-chat', 'reply', output)
         output[0]['status'] = 'completed'
@@ -243,5 +243,5 @@ async def test_native_dispatch_history_survives_incremental_stream_persistence()
         assert result['tool_call_id'] == replay_call['id'] == call['id']
         assert 'Matching rows' in result['content']
     finally:
-        await tasks.cleanup_task(redis, 'dispatch-task', 'dispatch-chat')
+        await tasks.cleanup_run(redis, 'dispatch-task', 'dispatch-chat')
         await redis.aclose()

@@ -285,13 +285,22 @@ def _source_copy_drops(sources) -> list[tuple]:
     return drops
 
 
+def _replace_saved_text(message: dict, path: tuple, text: str) -> None:
+    container = _get(message, path[:-1])
+    if path[0] == 'sources' and container[path[-1]] != text:
+        # Paragraph offsets refer to the original excerpt. Fall back to the source citation.
+        paragraphs = message['sources'][path[1]].get('paragraphs')
+        if isinstance(paragraphs, list) and path[-1] < len(paragraphs):
+            paragraphs[path[-1]] = []
+    container[path[-1]] = text
+
+
 def _apply(message: dict, targets: dict[tuple, tuple[str, int]], drops: list[tuple]) -> dict:
     if not targets and not drops:
         return message
     bounded = copy.deepcopy(message)  # containers are copied; the strings themselves are shared, not duplicated
     for path, (kind, target) in targets.items():
-        container = _get(bounded, path[:-1])
-        container[path[-1]] = shorten(container[path[-1]], target, kind)
+        _replace_saved_text(bounded, path, shorten(_get(bounded, path), target, kind))
     for path in drops:
         found = _get(bounded, path)
         if path[-1] == 'docs':
@@ -795,7 +804,7 @@ def keep_saved_shortening(stored, incoming):
             return incoming
         kept = copy.deepcopy(incoming)
         for path, old in restore.items():
-            _get(kept, path[:-1])[path[-1]] = old
+            _replace_saved_text(kept, path, old)
         return kept
     except Exception:
         log.exception('Could not compare a saved message with its saved copy')

@@ -16,7 +16,7 @@ import pytest_asyncio
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from open_webui import tasks as task_module
+from open_webui import runs as task_module
 from open_webui.models import chat_messages
 from open_webui.models.chat_messages import ChatMessage
 from open_webui.models.chats import Chat
@@ -44,8 +44,8 @@ async def timer_db(monkeypatch, tmp_path):
     monkeypatch.setattr(chat_messages, 'get_async_db_context', database)
     monkeypatch.setattr(timers, '_timer_locks', {})
     monkeypatch.setattr(subagents, '_parent_locks', {})
-    monkeypatch.setattr(task_module, 'tasks', {})
-    monkeypatch.setattr(timers, 'has_active_tasks', AsyncMock(return_value=False))
+    monkeypatch.setattr(task_module, 'runs', {})
+    monkeypatch.setattr(timers, 'has_active_runs', AsyncMock(return_value=False))
     monkeypatch.setattr(sio, 'emit', AsyncMock())
     monkeypatch.setattr(
         timers.Users, 'get_user_by_id', AsyncMock(return_value=SimpleNamespace(id='owner', role='user'))
@@ -65,7 +65,7 @@ async def timer_db(monkeypatch, tmp_path):
         AsyncMock(side_effect=AssertionError('The parent must not be loaded before admission')),
     )
     app = SimpleNamespace(
-        state=SimpleNamespace(redis=None, CHAT_COMPLETION_HANDLER=AsyncMock(return_value={'task_ids': []}))
+        state=SimpleNamespace(redis=None, CHAT_COMPLETION_HANDLER=AsyncMock(return_value={'run_ids': []}))
     )
 
     async def seed(parent='parent', timer_id='timer', *, status='running', claim='claim', due=None):
@@ -140,7 +140,7 @@ async def test_busy_parent_queues_without_loading_parent_history(timer_db, monke
         lock = subagents._parent_locks['parent'] = asyncio.Lock()
         await lock.acquire()
     else:
-        monkeypatch.setattr(timers, 'has_active_tasks', AsyncMock(return_value=True))
+        monkeypatch.setattr(timers, 'has_active_runs', AsyncMock(return_value=True))
     before = time.time_ns()
     try:
         await timers.execute_due_timer(db.app, 'timer', 'claim')
@@ -231,10 +231,10 @@ async def test_post_handoff_error_preserves_live_response(timer_db):
     await db.seed()
     finish = asyncio.Event()
     response = asyncio.create_task(finish.wait())
-    task_module.tasks['response'] = response
+    task_module.runs['response'] = response
 
     async def handler(request, form_data, **kwargs):
-        await timers.ChatMessages.upsert_message(form_data['id'], 'parent', 'owner', {'meta': {'task_id': 'response'}})
+        await timers.ChatMessages.upsert_message(form_data['id'], 'parent', 'owner', {'meta': {'run_id': 'response'}})
         raise RuntimeError('error after registration')
 
     db.app.state.CHAT_COMPLETION_HANDLER.side_effect = handler
@@ -245,7 +245,7 @@ async def test_post_handoff_error_preserves_live_response(timer_db):
         messages = await timers.ChatMessages.get_messages_map_by_chat_id('parent')
         assert len(messages) == 2
         current = messages[(await db.load('parent')).current_message_id]
-        assert current['role'] == 'assistant' and current['meta']['task_id'] == 'response'
+        assert current['role'] == 'assistant' and current['meta']['run_id'] == 'response'
     finally:
         finish.set()
         await response
@@ -256,7 +256,7 @@ async def test_cancelled_dispatcher_still_reserves_capacity_for_live_response(mo
     finish = asyncio.Event()
     prepared = asyncio.Event()
     response = asyncio.create_task(finish.wait())
-    monkeypatch.setattr(task_module, 'tasks', {'response': response})
+    monkeypatch.setattr(task_module, 'runs', {'response': response})
 
     async def prepare(*args):
         prepared.set()
@@ -316,7 +316,7 @@ async def test_scheduler_claims_only_free_slots_and_keeps_other_schedule_checks_
     monkeypatch.setattr(automations.Config, 'get', config)
     monkeypatch.setattr(timers, 'claim_due_timers', claim)
     monkeypatch.setattr(timers, 'execute_due_timer', prepare)
-    monkeypatch.setattr(task_module, 'tasks', response_tasks)
+    monkeypatch.setattr(task_module, 'runs', response_tasks)
     scheduler = asyncio.create_task(automations.scheduler_worker_loop(SimpleNamespace()))
     try:
         for _ in range(30):
@@ -331,3 +331,20 @@ async def test_scheduler_claims_only_free_slots_and_keeps_other_schedule_checks_
         finish.set()
         await asyncio.gather(*response_tasks.values())
         await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_expired_claim_is_recovered_once_and_stale_worker_cannot_publish(timer_db):
+    db = timer_db
+    await db.seed(status='pending')
+    now = time.time_ns()
+    [(timer, old)] = await timers.claim_due_timers(now)
+    assert await timers.claim_due_timers(now + 59_000_000_000) == []
+    [(same, new)] = await timers.claim_due_timers(now + 60_000_000_000)
+    assert same == timer and old != new
+    await timers.execute_due_timer(db.app, timer, old)
+    db.app.state.CHAT_COMPLETION_HANDLER.assert_not_awaited()
+    await timers.execute_due_timer(db.app, timer, new)
+    db.app.state.CHAT_COMPLETION_HANDLER.assert_awaited_once()
+    assert (await db.load(timer)).timer_at is None
+    assert await timers.claim_due_timers(now + 180_000_000_000) == []

@@ -176,6 +176,20 @@ class PgvectorClient(VectorDBBase):
             )
         )
 
+        if not PGVECTOR_PGCRYPTO:
+            self.session.execute(
+                text(
+                    'CREATE INDEX IF NOT EXISTS idx_document_chunk_file_id '
+                    "ON document_chunk (collection_name, (vmetadata ->> 'file_id'));"
+                )
+            )
+            self.session.execute(
+                text(
+                    'CREATE INDEX IF NOT EXISTS idx_document_chunk_hash '
+                    "ON document_chunk (collection_name, (vmetadata ->> 'hash'));"
+                )
+            )
+
     def _verify_schema(self, index_method: str) -> None:
         extensions = set(self.session.scalars(text("SELECT extname FROM pg_catalog.pg_extension")))
         required = {'vector', 'pgcrypto'} if PGVECTOR_PGCRYPTO else {'vector'}
@@ -187,7 +201,7 @@ class PgvectorClient(VectorDBBase):
         rows = self.session.execute(
             text("""
                 SELECT idx.relname, method.amname, col.attname, op.opcname,
-                       pg_catalog.pg_get_expr(i.indexprs, i.indrelid) AS expression
+                       pg_catalog.pg_get_expr(i.indexprs, i.indrelid) AS expression, i.indnkeyatts
                 FROM pg_catalog.pg_index i
                 JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
                 JOIN pg_catalog.pg_am method ON method.oid = idx.relam
@@ -195,12 +209,14 @@ class PgvectorClient(VectorDBBase):
                 LEFT JOIN pg_catalog.pg_attribute col
                   ON col.attrelid = i.indrelid AND col.attnum = i.indkey[0]
                 WHERE i.indrelid = pg_catalog.to_regclass('document_chunk')
-                  AND i.indisvalid AND i.indisready AND i.indpred IS NULL AND i.indnkeyatts = 1
+                  AND i.indisvalid AND i.indisready AND i.indpred IS NULL
+                  AND (i.indnkeyatts = 1 OR (i.indnkeyatts = 2 AND i.indkey[1] = 0))
             """)
         )
+        rows = list(rows)
         indexes = {
             name: (method, column_name, opclass, expression)
-            for name, method, column_name, opclass, expression in rows
+            for name, method, column_name, opclass, expression, count in rows if count == 1
         }
         vector_index = indexes.get('idx_document_chunk_vector')
         if not vector_index or vector_index[:3] != (index_method, 'vector', VECTOR_OPCLASS):
@@ -213,6 +229,13 @@ class PgvectorClient(VectorDBBase):
                 'Missing or incompatible idx_document_chunk_collection_name; expected btree on collection_name.'
             )
         if not PGVECTOR_PGCRYPTO:
+            metadata_keys = {
+                expression for _, method, column, _, expression, count in rows
+                if count == 2 and method == 'btree' and column == 'collection_name'
+            }
+            for key in ('file_id', 'hash'):
+                if f"(vmetadata ->> '{key}'::text)" not in metadata_keys:
+                    raise RuntimeError(f'Missing collection and {key} metadata index on document_chunk.')
             text_index = indexes.get('idx_document_chunk_text_search')
             # Existing English-language indexes and the initializer's simple dictionary are both supported.
             expressions = {
@@ -419,7 +442,7 @@ class PgvectorClient(VectorDBBase):
                         },
                     )
                 self.session.commit()
-                log.info("Encrypted & inserted %s into '%s'", len(items), collection_name)
+                log.debug("Encrypted & inserted %s into '%s'", len(items), collection_name)
 
             else:
                 new_items = []
@@ -435,7 +458,7 @@ class PgvectorClient(VectorDBBase):
                     new_items.append(new_chunk)
                 self.session.bulk_save_objects(new_items)
                 self.session.commit()
-                log.info("Inserted %s items into collection '%s'.", len(new_items), collection_name)
+                log.debug("Inserted %s items into collection '%s'.", len(new_items), collection_name)
         except Exception as e:
             self.session.rollback()
             log.exception(f'Error during insert: {e}')
@@ -474,7 +497,7 @@ class PgvectorClient(VectorDBBase):
                         },
                     )
                 self.session.commit()
-                log.info("Encrypted & upserted %s into '%s'", len(items), collection_name)
+                log.debug("Encrypted & upserted %s into '%s'", len(items), collection_name)
             else:
                 for item in items:
                     vector = self.adjust_vector_length(item['vector'])
@@ -494,7 +517,7 @@ class PgvectorClient(VectorDBBase):
                         )
                         self.session.add(new_chunk)
                 self.session.commit()
-                log.info("Upserted %s items into collection '%s'.", len(items), collection_name)
+                log.debug("Upserted %s items into collection '%s'.", len(items), collection_name)
         except Exception as e:
             self.session.rollback()
             log.exception(f'Error during upsert: {e}')

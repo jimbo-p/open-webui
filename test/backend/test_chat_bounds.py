@@ -366,7 +366,8 @@ def test_steady_growth_cuts_the_results_leaving_protection_and_re_cuts_older_one
     assert sum(rewrites) <= 2 * 10  # older results are cut again only when the cap steps down
 
 
-def test_long_growth_at_default_limits_never_leaves_a_newer_result_shorter_than_an_older_one(monkeypatch):
+def test_long_growth_under_aggregate_bounds_keeps_newer_results(monkeypatch):
+    monkeypatch.setitem(chat_bounds._tool_limit, 'chars', 4_000_000)
     monkeypatch.setitem(chat_bounds._compaction, 'enabled', False)
     messages, rewrites = grow_and_check(20, [1_000_000] * 3, env.CHAT_STORED_BULK_MAX_CHARS)
     lengths = [len(output_texts(messages[f'a{turn}'])[0]) for turn in range(20)]
@@ -598,7 +599,8 @@ async def test_migrated_tool_trace_survives_a_partial_save_and_visible_replay(ch
         await ChatMessages.upsert_message('a', 'c', 'owner', patch)
         async with chat_db() as session:
             saved = await session.get(ChatMessage, 'c-a')
-            assert ChatMessages.to_message(saved)['output'] == message['output']
+            visible = await ChatMessages.get_messages_map_by_chat_id('c', db=session)
+            assert visible['a']['output'] == message['output']
             assert saved.output == (analytics if overlap else message['output'])
 
 
@@ -976,6 +978,7 @@ def regenerated_after_interruption(dead_done, dead_sizes):
 
 
 def test_a_reply_cut_off_and_then_regenerated_is_ranked_as_a_reply_at_the_fork(monkeypatch):
+    monkeypatch.setitem(chat_bounds._tool_limit, 'chars', 4_000_000)
     monkeypatch.setitem(chat_bounds._compaction, 'enabled', True)
     messages = regenerated_after_interruption(False, [4_000_000] * 2)
     assert 'r0' not in chat_bounds._running(messages, sorted(messages, key=lambda key: messages[key]['timestamp']), ())
@@ -1025,3 +1028,13 @@ async def test_a_result_the_tool_loop_already_capped_is_not_cut_again(small_limi
     assert bound_message(two) is two  # two capped results fill the message's limit, their notes included
     assert bound_message(three) is not three  # over it: cut as before
     assert len(output_texts(bound_message(tool_message('b', [4_400])))[0]) <= chat_bounds._limits().tool_result
+
+
+def test_shortened_citation_discards_only_stale_paragraph_offsets(small_limits):
+    source = {'document': ['x' * 5000, 'short'], 'paragraphs': [[{'start': 4200}], [{'start': 0}]]}
+    original = {'sources': [source]}
+    saved = chat_bounds.bound_message(original)
+    assert saved['sources'][0]['paragraphs'] == [[], [{'start': 0}]]
+    assert source['paragraphs'][0] == [{'start': 4200}]
+    replay = chat_bounds.keep_saved_shortening(saved, original)
+    assert replay['sources'] == saved['sources']
