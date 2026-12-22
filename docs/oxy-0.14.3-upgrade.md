@@ -54,7 +54,8 @@ the purpose of a change, its own code is used unmodified.
 | `AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT` | 600 | A silent model is asked again after ten minutes, then ends. |
 | `AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER`, `AIOHTTP_CLIENT_TIMEOUT_EMBEDDING` | 600 | Both would follow the first value. |
 | `ACCESS_TOKEN_MAX_AGE` | 4w | Tools and app pages use this token for as long as today. Ending the session stops it at once. |
-| `ENABLE_CANVAS`, `ENABLE_ARTIFACTS`, `ENABLE_TETHER`, `ENABLE_RUNTIMES` | false | New features start switched off. |
+| `ENABLE_CANVAS`, `ENABLE_ARTIFACTS`, `ENABLE_RUNTIMES` | false | New features start switched off. |
+| `ENABLE_TETHER` | false | 0.14.0 offers it to everyone. The switch is new. |
 | `ENABLE_REAUTHENTICATION` | false | Off until the identity provider is shown to return the sign-in time. |
 
 `AIOHTTP_CLIENT_STREAM_TOTAL_TIMEOUT`, `OPENAI_API_NO_RESPONSE_RETRIES`, `ENABLE_ORJSON` and the `CHAT_*` bounds no
@@ -84,3 +85,21 @@ The six revisions from `3b7e1c9a5f20` to `a8c3e5f2d917` add tables and two colum
 `pinned_note`. Additions can run beside 0.14.0; the two removals wait until no 0.14.0 process is left. A session token
 issued by 0.14.0 has no `sid`, so everyone signs in once. Sign-in no longer returns a token to page scripts; companion
 pages must use the cookie or their own credential.
+
+## Qualification
+
+| Artifact | Value |
+| --- | --- |
+| Image source | `76735b3e2275bddd779ddb582130e55715ce630c`; later commits on this branch only change this record |
+| Build arguments | `BUILD_HASH=<source>`, `BUILD_CHANNEL=main`; `USE_SLIM`, `USE_CUDA` and `USE_OLLAMA` false |
+| Image | tag `v0.14.3-oxy1-76735b3e2`, `sha256:932875c0726a5992ad8ab1f22f76044add55e5e17b83497e409d21f59b52cf1a` |
+
+* **Tests in the image:** 188 backend tests passed, six of them on PostgreSQL.
+* **Schema:** the six revisions were applied while 0.14.0 served, undone, and applied again, without a failed request.
+* **Dev:** a shared test environment was moved to this release, back to 0.14.0 and forward again while test traffic ran.
+  No request failed and every replaced server exited cleanly. Browser checks for sign-in, chat, files, tools, companion
+  pages, automations, timers and sign-out passed after each move, and an API comparison with 0.14.0 found no difference
+  that a client of ours reads. Those moves used an earlier build. This image adds the shared query embedding, the second
+  try for calls that are not streamed and the rule for connected machines, and passed the browser checks again.
+* **Side by side:** a private copy ran both releases on one set of settings. 268 differently configured assistants sent
+  the model the same instructions, parameters, file text and title requests. Only descriptions of built-in tools differ.
