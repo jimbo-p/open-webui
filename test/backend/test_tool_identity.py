@@ -15,8 +15,13 @@ from open_webui.utils import auth, mfa
 
 @pytest.fixture
 def identity(monkeypatch):
-    user = SimpleNamespace(id='u1', email='user@example.com', name='Tool User', role='user')
-    record = SimpleNamespace(active=True, session_stamp='current', mfa=None)
+    user = SimpleNamespace(id='u1', email='user@example.com', name='Tool User', role='user', archived_at=None)
+    record = SimpleNamespace(session_stamp='current', mfa=None)
+    now = int(time.time())
+    session = SimpleNamespace(
+        user_id='u1', refresh_token_id='r1', data={'type': 'browser'}, updated_at=now, expires_at=now + 86400
+    )
+    stored = {'s1': session}
     config = {
         'auth.enable_api_keys': True,
         'user.permissions': {},
@@ -27,7 +32,9 @@ def identity(monkeypatch):
     monkeypatch.setattr(auth.Users, 'get_user_by_id', AsyncMock(return_value=user))
     monkeypatch.setattr(auth.Users, 'get_user_by_api_key', AsyncMock(return_value=user))
     monkeypatch.setattr(auth.Users, 'update_last_active_by_id', AsyncMock())
-    monkeypatch.setattr(auth.Auths, 'get_auth_user_session', AsyncMock(return_value=(record, user, None)))
+    monkeypatch.setattr(
+        auth.Auths, 'get_auth_user_session', AsyncMock(side_effect=lambda uid, sid: (record, user, stored.get(sid)))
+    )
     monkeypatch.setattr(auth.Auths, 'get_auth_by_id', AsyncMock(return_value=record))
     monkeypatch.setattr(auth.Config, 'get_many', AsyncMock(side_effect=lambda *keys: config))
     monkeypatch.setattr(auth, 'has_permission', AsyncMock(return_value=True))
@@ -40,12 +47,14 @@ def identity(monkeypatch):
         yield None
 
     app.dependency_overrides[auths.get_async_session] = no_db
-    return app, user, record, config
+    return app, user, record, config, stored
 
 
 def token(kind='automation', **claims):
+    session = {'sid': 's1'} if kind == 'session' else {}
     return auth.create_token(
-        {'id': 'u1', 'typ': kind, 'session_stamp': 'current', **claims}, expires_delta=dt.timedelta(minutes=1)
+        {'id': 'u1', 'typ': kind, 'session_stamp': 'current', **session, **claims},
+        expires_delta=dt.timedelta(minutes=1),
     )
 
 
@@ -78,9 +87,9 @@ async def test_introspection_does_not_open_browser_session_endpoint_to_machine_c
 @pytest.mark.asyncio
 @pytest.mark.parametrize('include_context', [False, True])
 @pytest.mark.parametrize(
-    'case', ['missing', 'malformed', 'expired', 'revoked', 'unknown_type', 'inactive', 'pending', 'unknown_key']
+    'case', ['missing', 'malformed', 'expired', 'revoked', 'archived', 'pending', 'unknown_key']
 )
-async def test_introspection_rejects_invalid_credentials_and_inactive_users(
+async def test_introspection_rejects_invalid_credentials_and_archived_users(
     identity, case, include_context, monkeypatch
 ):
     credential = token()
@@ -95,10 +104,8 @@ async def test_introspection_rejects_invalid_credentials_and_inactive_users(
         )
     elif case == 'revoked':
         identity[2].session_stamp = 'new-stamp'
-    elif case == 'unknown_type':
-        credential = token('mfa_challenge')
-    elif case == 'inactive':
-        identity[2].active = False
+    elif case == 'archived':
+        identity[1].archived_at = 1
     elif case == 'pending':
         identity[1].role = 'pending'
     elif case == 'unknown_key':
@@ -133,10 +140,27 @@ async def test_introspection_keeps_browser_mfa_requirement(identity, include_con
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'kind',
+    ['refresh', 'session_code', 'device_cookie', 'artifact_view', 'browser_view', 'agent_session', 'mfa_challenge'],
+)
+async def test_introspection_accepts_only_access_tokens(identity, kind):
+    response = await request(identity, token(kind, sid='s1'), include_context=True)
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('include_context', [False, True])
-async def test_introspection_honors_redis_token_revocation(identity, include_context):
-    identity[0].state.redis = SimpleNamespace(get=AsyncMock(return_value='1'))
-    response = await request(identity, token(), include_context=include_context)
+@pytest.mark.parametrize('case', ['signed_out', 'past_deadline', 'another_person', 'no_session_id'])
+async def test_introspection_ends_with_the_browser_session(identity, include_context, case):
+    credential = token('session', **({'sid': None} if case == 'no_session_id' else {}))
+    if case == 'signed_out':
+        identity[4].clear()
+    elif case == 'past_deadline':
+        identity[4]['s1'].expires_at = int(time.time())
+    elif case == 'another_person':
+        identity[4]['s1'].user_id = 'u2'
+    response = await request(identity, credential, include_context=include_context)
     assert response.status_code == 401
 
 
@@ -154,13 +178,13 @@ async def test_verification_context_preserves_validated_jwt_lineage_without_cred
 
     assert response.status_code == 200, response.text
     context = response.json()['verification_context']
+    lineage = ('session_stamp', 'typ', 'auth_method', 'mfa_verified', 'exp', 'iat', 'jti', 'sid')
     assert context == {
         'version': 1,
         'user_id': 'u1',
-        'claims': {
-            key: source[key] for key in ('session_stamp', 'typ', 'auth_method', 'mfa_verified', 'exp', 'iat', 'jti')
-        },
+        'claims': {key: source[key] for key in lineage if key in source},
     }
+    assert ('sid' in context['claims']) is (kind == 'session')
     assert credential not in response.text
     assert 'must-not-be-returned' not in response.text
     assert 'token' not in response.json()
@@ -169,14 +193,11 @@ async def test_verification_context_preserves_validated_jwt_lineage_without_cred
 
 
 @pytest.mark.asyncio
-async def test_legacy_verification_context_preserves_null_stamp_and_absent_lineage(identity):
+async def test_a_token_from_before_sessions_signs_nobody_in(identity):
     identity[2].session_stamp = None
     credential = auth.jwt.encode({'id': 'u1'}, auth.SESSION_SECRET, algorithm=auth.ALGORITHM)
 
-    response = await request(identity, credential, include_context=True)
-
-    assert response.status_code == 200, response.text
-    assert response.json()['verification_context']['claims'] == {'session_stamp': None, 'typ': 'session'}
+    assert (await request(identity, credential, include_context=True)).status_code == 401
 
 
 @pytest.mark.asyncio
@@ -224,8 +245,8 @@ async def test_api_key_verification_context_uses_active_account_and_short_lifeti
 
 
 @pytest.mark.asyncio
-async def test_api_key_verification_context_refuses_inactive_account(identity):
-    identity[2].active = False
+async def test_api_key_verification_context_refuses_archived_account(identity):
+    identity[1].archived_at = 1
 
     response = await request(identity, 'sk-test-key', include_context=True)
 

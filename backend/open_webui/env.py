@@ -150,15 +150,17 @@ INSTANCE_ID = os.getenv('INSTANCE_ID', str(uuid4()))
 
 ENABLE_DB_MIGRATIONS = os.getenv('ENABLE_DB_MIGRATIONS', 'True').lower() == 'true'
 
-# Swap the JSON encoder/decoder used across the app (HTTP request bodies, JSONResponse
-# bodies, upstream provider responses, socket.io payloads) from the stdlib `json` module
-# to orjson. Faster, but stricter: see open_webui/utils/json_codec.py for the differences.
-ENABLE_ORJSON = os.getenv('ENABLE_ORJSON', 'True').lower() == 'true'
+# Parse JSON across the app (HTTP request bodies, upstream provider responses, socket.io
+# payloads, DB JSON columns) with jiter instead of the stdlib `json` module. Serializing
+# stays stdlib either way: see open_webui/utils/json_codec.py.
+ENABLE_JITER = os.getenv('ENABLE_JITER', 'True').lower() == 'true'
 
 
 # Function to parse each section
 def parse_section(section):
     items = []
+    if section is None:
+        return items
     for li in section.find_all('li'):
         # Extract raw HTML string
         raw_html = str(li)
@@ -182,6 +184,9 @@ try:
 
 except Exception:
     changelog_content = (pkgutil.get_data('open_webui', 'CHANGELOG.md') or b'').decode()
+
+# Keep the file header and the five versions the popup shows
+changelog_content = '\n## ['.join(changelog_content.split('\n## [', 6)[:6])
 
 # Convert markdown content to HTML
 html_content = markdown.markdown(changelog_content)
@@ -289,6 +294,9 @@ elif DATABASE_TYPE == 'sqlite+sqlcipher' and not os.getenv('DATABASE_URL'):
 # Replace the postgres:// with postgresql://
 if 'postgres://' in DATABASE_URL:
     DATABASE_URL = DATABASE_URL.replace('postgres://', 'postgresql://')
+
+# Lets migrations bypass a pooler such as PgBouncer
+DATABASE_MIGRATION_URL = os.getenv('DATABASE_MIGRATION_URL', DATABASE_URL).replace('postgres://', 'postgresql://')
 
 DATABASE_SCHEMA = os.getenv('DATABASE_SCHEMA', None)
 DATABASE_ENABLE_IAM_TOKEN_AUTH = os.getenv('DATABASE_ENABLE_IAM_TOKEN_AUTH', 'False').lower() == 'true'
@@ -622,28 +630,6 @@ else:
 if AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT is not None and AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT <= 0:
     AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT = None
 
-# Total budget for one streaming model call (headers and body). A long answer that keeps
-# arriving should not be cut at the non-streaming limit; a silent one is still bounded by
-# AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT. Defaults to AIOHTTP_CLIENT_TIMEOUT.
-_aiohttp_stream_total_raw = os.getenv('AIOHTTP_CLIENT_STREAM_TOTAL_TIMEOUT', '')
-try:
-    AIOHTTP_CLIENT_STREAM_TOTAL_TIMEOUT = (
-        int(_aiohttp_stream_total_raw) if _aiohttp_stream_total_raw else AIOHTTP_CLIENT_TIMEOUT
-    )
-except (ValueError, TypeError):
-    AIOHTTP_CLIENT_STREAM_TOTAL_TIMEOUT = AIOHTTP_CLIENT_TIMEOUT
-if AIOHTTP_CLIENT_STREAM_TOTAL_TIMEOUT is not None and AIOHTTP_CLIENT_STREAM_TOTAL_TIMEOUT <= 0:
-    AIOHTTP_CLIENT_STREAM_TOTAL_TIMEOUT = None
-
-# Extra attempts for an OpenAI-compatible chat request that got no usable response: a
-# connection error before any headers, a load balancer error page (502/503/504 HTML), or,
-# for streaming requests, no headers within AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT. Nothing has
-# reached the user at that point. 0 keeps the upstream behaviour; at most 2.
-try:
-    OPENAI_API_NO_RESPONSE_RETRIES = min(2, max(0, int(os.getenv('OPENAI_API_NO_RESPONSE_RETRIES', '0') or 0)))
-except (ValueError, TypeError):
-    OPENAI_API_NO_RESPONSE_RETRIES = 0
-
 
 # SSL verification for general outbound requests (OpenAI, OAuth, etc.).
 # Accepts "True", "False", or a path to a CA bundle file.
@@ -812,6 +798,8 @@ else:
 # Auth
 
 WEBUI_AUTH = os.getenv('WEBUI_AUTH', 'True').lower() == 'true'
+ENABLE_BEARER_SESSIONS = os.getenv('ENABLE_BEARER_SESSIONS', 'True').lower() == 'true'
+ENABLE_BROWSER_SESSION_BINDING = os.getenv('ENABLE_BROWSER_SESSION_BINDING', 'True').lower() == 'true'
 
 ENABLE_INITIAL_ADMIN_SIGNUP = os.getenv('ENABLE_INITIAL_ADMIN_SIGNUP', 'False').lower() == 'true'
 ENABLE_SIGNUP_PASSWORD_CONFIRMATION = os.getenv('ENABLE_SIGNUP_PASSWORD_CONFIRMATION', 'False').lower() == 'true'
@@ -913,6 +901,15 @@ MINERU_MAX_MARKDOWN_BYTES = (
     int(os.getenv('MINERU_MAX_MARKDOWN_BYTES')) if os.getenv('MINERU_MAX_MARKDOWN_BYTES') else None
 )
 
+# Per-PDF limits for the built-in PDF extractor: a small crafted PDF can unpack and emit
+# enough data to stall the server. Unset means no limit beyond pypdf's own.
+PDF_LOADER_MAX_CONTENT_BYTES = (
+    int(os.getenv('PDF_LOADER_MAX_CONTENT_BYTES')) if os.getenv('PDF_LOADER_MAX_CONTENT_BYTES') else None
+)
+PDF_LOADER_MAX_TEXT_CHARS = (
+    int(os.getenv('PDF_LOADER_MAX_TEXT_CHARS')) if os.getenv('PDF_LOADER_MAX_TEXT_CHARS') else None
+)
+
 rapidocr_params = os.getenv('RAPIDOCR_PARAMS', '{"EngineConfig.onnxruntime.intra_op_num_threads": 1}')
 try:
     rapidocr_params = json.loads(rapidocr_params)
@@ -923,7 +920,7 @@ if not isinstance(rapidocr_params, dict):
 
 RAPIDOCR_PARAMS = rapidocr_params
 
-# When enabled, skips pydub-based preprocessing (format conversion, compression,
+# When enabled, skips ffmpeg-based preprocessing (format conversion, compression,
 # and chunked splitting) before sending files to processing engines. Useful when
 # the upstream provider handles these steps or when ffmpeg is unavailable.
 BYPASS_PYDUB_PREPROCESSING = USE_SLIM or os.getenv('BYPASS_PYDUB_PREPROCESSING', 'False').lower() == 'true'
@@ -1228,26 +1225,6 @@ KNOWLEDGE_GREP_MAX_MATCHES = _int_env('KNOWLEDGE_GREP_MAX_MATCHES', 50)
 # Characters returned by view_file.
 VIEW_FILE_MAX_CHARS = _int_env('VIEW_FILE_MAX_CHARS', 100_000)
 VIEW_FILE_DEFAULT_MAX_CHARS = _int_env('VIEW_FILE_DEFAULT_MAX_CHARS', 10_000)
-# Saved-chat bounds (utils/chat_bounds.py). Only saved copies of tool results, citation excerpts and inline file
-# text are bounded; what people type and what models write is never changed. A chat over these sizes could not be
-# replayed to any model anyway, and loading one took several GB of memory on every save and every open.
-CHAT_STORAGE_BOUNDS = os.getenv('CHAT_STORAGE_BOUNDS', 'true').strip().lower() not in ('0', 'false', 'no', 'off')
-# Tool-result characters kept in one saved message (all of its tool results together).
-CHAT_MESSAGE_TOOL_OUTPUT_MAX_CHARS = _int_env('CHAT_MESSAGE_TOOL_OUTPUT_MAX_CHARS', 8_000_000)
-# Characters of one citation excerpt, and of all citation excerpts of one message. The model never reads these.
-CHAT_SOURCE_DOCUMENT_MAX_CHARS = _int_env('CHAT_SOURCE_DOCUMENT_MAX_CHARS', 100_000)
-CHAT_MESSAGE_SOURCES_MAX_CHARS = _int_env('CHAT_MESSAGE_SOURCES_MAX_CHARS', 2_000_000)
-# A file attachment's copied text above this is dropped from the message; it stays in the file record.
-CHAT_INLINE_FILE_CONTENT_MAX_CHARS = _int_env('CHAT_INLINE_FILE_CONTENT_MAX_CHARS', 1_000_000)
-# Tool-result and citation characters kept in one whole chat. Recent work (everything written since the last
-# CHAT_BOUND_PROTECTED_TURNS prompts, and everything under the fork the user is working at) is protected first, as
-# far as this budget allows; replayed tool results never go below CHAT_TRIM_OLD_PREVIEW_CHARS.
-CHAT_STORED_BULK_MAX_CHARS = _int_env('CHAT_STORED_BULK_MAX_CHARS', 16_000_000)
-CHAT_BOUND_PROTECTED_TURNS = _int_env('CHAT_BOUND_PROTECTED_TURNS', 2)
-# A shortened text keeps at least this many characters (its start and end). When a chat is still over its budget
-# after that, its oldest copies are shortened further, oldest message first, to a short preview.
-CHAT_TRIM_PREVIEW_MIN_CHARS = _int_env('CHAT_TRIM_PREVIEW_MIN_CHARS', 20_000)
-CHAT_TRIM_OLD_PREVIEW_CHARS = _int_env('CHAT_TRIM_OLD_PREVIEW_CHARS', 2_000)
 
 # Tools/functions pip options
 
@@ -1273,6 +1250,8 @@ OFFLINE_MODE = os.getenv('OFFLINE_MODE', 'false').lower() == 'true'
 if OFFLINE_MODE:
     os.environ['HF_HUB_OFFLINE'] = '1'
     ENABLE_VERSION_UPDATE_CHECK = False
+
+ENABLE_RUNTIMES = os.getenv('ENABLE_RUNTIMES', 'False' if OFFLINE_MODE else 'True').lower() == 'true'
 
 # Pyodide file persistence
 

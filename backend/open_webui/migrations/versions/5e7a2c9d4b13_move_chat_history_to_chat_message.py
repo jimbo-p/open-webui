@@ -193,7 +193,7 @@ def _move_chat_history(
         _drop_saved_list_entries(chat_id, messages, existing)
 
     now = int(time.time())
-    updates, inserts, recovered_outputs = [], [], []
+    updates, inserts = [], []
     for message_id, message in messages.items():
         row_id = f'{chat_id}-{message_id}'
         created_at = _recorded_timestamp(message.get('timestamp'))
@@ -210,15 +210,7 @@ def _move_chat_history(
                 'created_at': created_at or stored.created_at,
                 **_message_columns(message),
             }
-            migrated = _with_data(row, message)
-            legacy_output = message.get('output')
-            if legacy_output and legacy_output != stored.output:
-                if not stored.output:
-                    recovered_outputs.append({'message_id': row_id, 'legacy_output': legacy_output})
-                else:
-                    # Keep the normalized analytics row and reconstruct the original visible history.
-                    migrated['data']['output'] = legacy_output
-            updates.append(migrated)
+            updates.append(_with_data(row, message))
         else:
             row = {
                 'id': row_id,
@@ -248,13 +240,6 @@ def _move_chat_history(
             .where(columns.id == sa.bindparam('row_id'))
             .values({key: sa.bindparam(key) for key in updates[0] if key != 'row_id'}),
             updates,
-        )
-    if recovered_outputs:
-        conn.execute(
-            sa.update(chat_message_table)
-            .where(columns.id == sa.bindparam('message_id'))
-            .values(output=sa.bindparam('legacy_output')),
-            recovered_outputs,
         )
     if inserts:
         conn.execute(sa.insert(chat_message_table), inserts)

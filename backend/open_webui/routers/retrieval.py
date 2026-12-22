@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional, Sequence, Union
 from urllib.parse import unquote, urlparse
 
+import aiohttp
 import tiktoken
 from fastapi import (
     APIRouter,
@@ -30,8 +31,6 @@ from fastapi import (
 )
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from langchain_core.documents import Document
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from open_webui.config import (
     Config,
     DEFAULT_LOCALE,
@@ -40,6 +39,7 @@ from open_webui.config import (
     RERANKING_MODEL_AUTO_UPDATE,
     RERANKING_MODEL_TRUST_REMOTE_CODE,
     UPLOAD_DIR,
+    VECTOR_DB,
 )
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import (
@@ -62,15 +62,20 @@ from open_webui.events import EVENTS, publish_event
 from open_webui.internal.db import get_async_db, get_async_session
 from open_webui.models.files import FileModel, Files, FileUpdateForm
 from open_webui.models.knowledge import Knowledges
-from open_webui.models.users import UserModel
+from open_webui.models.users import UserModel, Users
 
 # Document loaders
+from open_webui.retrieval.loaders.base import Document
 from open_webui.retrieval.loaders.youtube import YoutubeLoader, YoutubeTranscriptError
-from open_webui.retrieval.markdown_splitter import LinearMarkdownHeaderTextSplitter
-from open_webui.retrieval.token_splitter import NumpyTokenTextSplitter, count_tokens
 from open_webui.retrieval.skip_extraction import skip_extraction_reason, skip_extraction_stub
+from open_webui.retrieval.splitters import (
+    MarkdownHeaderTextSplitter,
+    RecursiveCharacterTextSplitter,
+    TokenTextSplitter,
+)
 from open_webui.retrieval.utils import (
     TIKTOKEN_DISALLOWED_SPECIAL,
+    _is_safe_collection_name,
     build_loader_from_config,
     filter_accessible_collections,
     get_content_from_url,
@@ -84,6 +89,7 @@ from open_webui.retrieval.utils import (
     query_collection_with_hybrid_search,
     query_doc,
     query_doc_with_hybrid_search,
+    resolve_collection_names,
 )
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.retrieval.vector.factory import get_vector_db_client
@@ -1401,8 +1407,7 @@ def get_splitter_length_function(
 ) -> Callable[[str], int]:
     if config['rag.text_splitter'] == 'token':
         encoding = tiktoken.get_encoding(str(config['rag.tiktoken_encoding_name']))
-        # Same count as len(encoding.encode(...)), without a Python list of every token (see token_splitter).
-        return lambda text: count_tokens(encoding, text, disallowed_special=TIKTOKEN_DISALLOWED_SPECIAL)
+        return lambda text: len(encoding.encode_to_numpy(text, disallowed_special=TIKTOKEN_DISALLOWED_SPECIAL))
 
     if config['rag.text_splitter'] == 'token_transformers':
         tokenizer = get_transformers_tokenizer(request, config)
@@ -1476,7 +1481,7 @@ def _chunk_docs(
         if config['rag.enable_markdown_header_text_splitter']:
             log.debug('Using markdown header text splitter')
             # Define headers to split on - covering most common markdown header levels
-            markdown_splitter = LinearMarkdownHeaderTextSplitter(
+            markdown_splitter = MarkdownHeaderTextSplitter(
                 headers_to_split_on=[
                     ('#', 'Header 1'),
                     ('##', 'Header 2'),
@@ -1504,24 +1509,22 @@ def _chunk_docs(
             if config['rag.chunk_min_size_target'] > 0:
                 docs = merge_docs_to_target_size(request, docs, config)
 
-        # add_start_index stays off: nothing reads metadata['start_index'], and langchain's search
-        # for it is quadratic on large one-line texts (minutes of CPU in the serving process).
         if config['rag.text_splitter'] in ['', 'character']:
             text_splitter = RecursiveCharacterTextSplitter(
                 chunk_size=config['rag.chunk_size'],
                 chunk_overlap=config['rag.chunk_overlap'],
-                add_start_index=False,
+                add_start_index=True,
             )
             docs = text_splitter.split_documents(docs)
         elif config['rag.text_splitter'] == 'token':
             log.debug('Using token text splitter: %s', config['rag.tiktoken_encoding_name'])
 
             tiktoken.get_encoding(str(config['rag.tiktoken_encoding_name']))
-            # Same chunks as langchain's TokenTextSplitter, with token ids in a numpy array (see token_splitter).
-            text_splitter = NumpyTokenTextSplitter(
+            text_splitter = TokenTextSplitter(
                 encoding_name=str(config['rag.tiktoken_encoding_name']),
                 chunk_size=config['rag.chunk_size'],
                 chunk_overlap=config['rag.chunk_overlap'],
+                # Oxy: nothing reads start_index, and searching for it is quadratic with a token overlap.
                 add_start_index=False,
                 disallowed_special=TIKTOKEN_DISALLOWED_SPECIAL,
             )
@@ -1533,7 +1536,7 @@ def _chunk_docs(
                 chunk_size=config['rag.chunk_size'],
                 chunk_overlap=config['rag.chunk_overlap'],
                 length_function=get_splitter_length_function(request, config),
-                add_start_index=False,
+                add_start_index=True,
             )
             docs = text_splitter.split_documents(docs)
         else:
@@ -1600,14 +1603,23 @@ async def save_docs_to_vector_db(
             for start in range(0, len(texts), buffer_size):
                 buffer_texts = texts[start : start + buffer_size]
                 started_at = time.monotonic()
-                embeddings = await asyncio.wait_for(
-                    embedding_function(
-                        [text.replace('\n', ' ') for text in buffer_texts],
-                        prefix=config['rag.embedding_content_prefix'],
-                        user=user,
-                    ),
-                    timeout=embedding_timeout,
-                )
+                try:
+                    embeddings = await asyncio.wait_for(
+                        embedding_function(
+                            [text.replace('\n', ' ') for text in buffer_texts],
+                            prefix=config['rag.embedding_content_prefix'],
+                            user=user,
+                        ),
+                        timeout=embedding_timeout,
+                    )
+                # Users see this reason: timeouts carry no text, and the others name the service's address.
+                except TimeoutError as e:
+                    raise Exception('The embedding service timed out.') from e
+                except aiohttp.ClientResponseError as e:
+                    reason = 'timed out' if e.status == 504 else 'returned an error'
+                    raise Exception(f'The embedding service {reason} ({e.status}).') from e
+                except aiohttp.ClientConnectionError as e:
+                    raise Exception('Could not connect to the embedding service.') from e
                 if embedding_timeout is not None:
                     embedding_timeout = max(embedding_timeout - (time.monotonic() - started_at), 0)
                 log.debug('embeddings generated %s for %s items', len(embeddings), len(buffer_texts))
@@ -1881,8 +1893,7 @@ async def index_file(
                 {'content': text_content},
                 db=db,
             )
-            # Off the event loop: extracted text can be 100+ MB.
-            hash = await asyncio.to_thread(calculate_sha256_string, text_content)
+            hash = calculate_sha256_string(text_content)
 
             if config['rag.bypass_embedding_and_retrieval']:
                 await Files.update_file_hash_by_id(file.id, hash, db=db)
@@ -3167,6 +3178,78 @@ async def stop_reindex(request: Request, user=Depends(get_admin_user)):
     return await stop_run(request.app.state.redis, REINDEX_RUN_ID)
 
 
+# Matches PAGE_SIZE in routers/files.py
+VECTOR_COLLECTION_PAGE_SIZE = 50
+
+
+@router.get('/vector/collections')
+async def get_vector_collections(user=Depends(get_admin_user)):
+    try:
+        names = await ASYNC_VECTOR_DB_CLIENT.list_collections()
+    except Exception as e:
+        log.exception(e)
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, ERROR_MESSAGES.DEFAULT(e))
+    if names is None:
+        return {'vector_db': VECTOR_DB, 'supported': False, 'items': []}
+
+    # Backends normalize names (Milvus underscores, Weaviate capitals), so match every spelling
+    spellings = {name: resolve_collection_names(name) for name in names}
+    candidates = set().union(*spellings.values())
+    file_ids = [c.removeprefix('file-') for c in candidates if c.startswith('file-')]
+    user_ids = [c.removeprefix('user-memory-') for c in candidates if c.startswith('user-memory-')]
+    files = (
+        {f.id: (f.meta or {}).get('name') for f in await Files.get_file_metadatas_by_ids(file_ids)} if file_ids else {}
+    )
+    users = {u.id: u.name for u in await Users.get_users_by_user_ids(user_ids)} if user_ids else {}
+    knowledge = await Knowledges.get_knowledge_names_by_ids(list(candidates))
+
+    def describe(name: str) -> dict:
+        for c in spellings[name]:
+            if c.startswith('file-') and c.removeprefix('file-') in files:
+                return {'type': 'file', 'label': files[c.removeprefix('file-')]}
+            if c in knowledge:
+                return {'type': 'knowledge', 'label': knowledge[c]}
+            if c.startswith('user-memory-'):
+                return {'type': 'memory', 'label': users.get(c.removeprefix('user-memory-'))}
+            if c.startswith('web-search-'):
+                return {'type': 'web_search', 'label': None}
+            # URL and YouTube collections are named by the first 63 characters of a SHA-256 digest
+            if len(c) == 63 and all(ch in '0123456789abcdef' for ch in c):
+                return {'type': 'web', 'label': None}
+        return {'type': None, 'label': None}
+
+    return {
+        'vector_db': VECTOR_DB,
+        'supported': True,
+        'items': [{'name': name, **describe(name)} for name in sorted(names)],
+    }
+
+
+@router.get('/vector/collections/{name}')
+async def get_vector_collection(name: str, page: int = Query(1, ge=1), user=Depends(get_admin_user)):
+    if not _is_safe_collection_name(name):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, ERROR_MESSAGES.NOT_FOUND)
+    skip = (page - 1) * VECTOR_COLLECTION_PAGE_SIZE
+    try:
+        # query has no offset, so read through the end of this page plus one row to tell whether more follow
+        result = await ASYNC_VECTOR_DB_CLIENT.query(name, filter={}, limit=skip + VECTOR_COLLECTION_PAGE_SIZE + 1)
+    except Exception as e:
+        log.exception(e)
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, ERROR_MESSAGES.DEFAULT(e))
+    if not result or not result.ids:
+        return {'items': [], 'has_more': False}
+
+    # Some backends ignore the limit for an empty filter, so slicing also bounds the page
+    rows = list(zip(result.ids[0], result.documents[0], result.metadatas[0]))[skip:]
+    return {
+        'items': [
+            {'id': str(id), 'text': text, 'metadata': metadata}
+            for id, text, metadata in rows[:VECTOR_COLLECTION_PAGE_SIZE]
+        ],
+        'has_more': len(rows) > VECTOR_COLLECTION_PAGE_SIZE,
+    }
+
+
 @router.post('/reset/db')
 async def reset_vector_db(
     request: Request,
@@ -3295,7 +3378,7 @@ async def process_files_batch(
                 continue
 
             text_content = file.data.get('content', '')
-            hash = await asyncio.to_thread(calculate_sha256_string, text_content)
+            hash = calculate_sha256_string(text_content)
             if hash in seen_hashes or await run_in_threadpool(has_duplicate_content, collection_name, hash, file.id):
                 raise ValueError(ERROR_MESSAGES.DUPLICATE_CONTENT)
             seen_hashes.add(hash)
