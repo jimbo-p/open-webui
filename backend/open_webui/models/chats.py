@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from hashlib import sha256
 import logging
 import re
 import time
@@ -23,10 +22,9 @@ from open_webui.models.chat_messages import ChatMessage, ChatMessages
 from open_webui.models.folders import Folders
 from open_webui.models.tags import Tags, delete_resource_tags, get_tag_id, resource_tag_filter
 from open_webui.runs import has_active_runs
-from open_webui.utils.chat_bounds import bound_chat, inline_files, keep_saved_shortening
 from open_webui.utils.misc import get_output_text, sanitize_data_for_db, sanitize_text_for_db
 from open_webui.utils.session_records import has_pending_tool_approval
-from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import (
     JSON,
     BigInteger,
@@ -55,28 +53,6 @@ from sqlalchemy.sql.expression import bindparam
 
 log = logging.getLogger(__name__)
 ACTIVE_CHAT_GAP_SECONDS = 30 * 60
-# When this worker last read whether context compaction is on (the saved-chat bounds need it before a save).
-_compaction_checked = {'at': float('-inf')}
-
-
-async def refresh_compaction_flag(max_age: float = 60.0) -> None:
-    """Read the compaction setting at most once a minute per worker, so a cold worker's first saves already
-    know which copies the model replays."""
-    now = time.monotonic()
-    if now - _compaction_checked['at'] < max_age:
-        return
-    _compaction_checked['at'] = now
-    try:
-        from open_webui.models.config import Config
-        from open_webui.utils.chat_bounds import note_tool_output_limit
-        from open_webui.utils.context_compaction import _load_config
-
-        note_tool_output_limit(await Config.get('tools.output_max_chars'))
-        await _load_config()  # records the flag for the bounds
-    except Exception as error:
-        log.debug('Could not read the context compaction setting: %s', error)
-
-
 # Filter token for chats without a folder status. The status itself is stored and returned as null;
 # only query strings, which can't carry null, need a name for it.
 NO_FOLDER_STATUS = 'none'
@@ -175,7 +151,7 @@ def chat_search_message_content_match_sql(dialect_name: str, key: str) -> str:
         SELECT 1
         FROM chat_message AS message
         WHERE message.chat_id = Chat.id
-        AND LOWER({content}) LIKE '%' || :{key} || '%'
+        AND LOWER({content}) LIKE '%' || :{key} || '%' ESCAPE '\\'
     )
     """
 
@@ -302,16 +278,6 @@ class ChatModel(BaseModel):
     @classmethod
     def normalize_variables(cls, value):
         return value if isinstance(value, dict) else {}
-
-    @field_validator('chat')
-    @classmethod
-    def bound_saved_chat(cls, value, info: ValidationInfo):
-        # Every load, save, export and share goes through this model, so an oversized chat is served (and saved
-        # back by the frontend) within the saved-chat bounds instead of being copied whole again. Save paths that
-        # have just bounded the chat they store pass context={'bounded': True}.
-        if info.context and info.context.get('bounded'):
-            return value
-        return bound_chat(value)
 
 
 class ChatFile(Base):
@@ -508,11 +474,7 @@ class ChatTable:
             if session.bind.dialect.name == 'sqlite':
                 await session.execute(text('BEGIN IMMEDIATE'))
             chat = await session.get(Chat, id, with_for_update=True)
-            session.info['defer_saved_chat_bounds'] = True
             yield session, chat
-            keep = session.info.pop('saved_chat_bounds_pending', set())
-            if chat is not None and keep:
-                await ChatMessages.bound_stored_rows(session, chat.id, chat.current_message_id, keep)
             await session.commit()
 
     @asynccontextmanager
@@ -532,45 +494,8 @@ class ChatTable:
             yield message
             message = self._clean_null_bytes(message)
             await ChatMessages.upsert_message(message_id, chat_id, row.user_id, message, db=session)
-
-    @staticmethod
-    async def _droppable_files(session, chat: dict, owner_id: str) -> dict:
-        """Return lengths only for copies proven identical to the owner's durable file text."""
-        candidates = {}
-        for item in inline_files(chat):
-            content = item['file']['data']['content']
-            if candidates.setdefault(item['id'], content) != content:
-                candidates[item['id']] = None
-        candidates = {key: value for key, value in candidates.items() if value is not None}
-        if not candidates:
-            return {}
-        from open_webui.models.files import File
-
-        content = File.data['content'].as_string()
-        try:
-            async with session.begin_nested():
-                if session.bind.dialect.name == 'postgresql':
-                    query = select(File.id, func.sha256(func.convert_to(content, 'UTF8'))).where(
-                        File.id.in_(candidates), File.user_id == owner_id
-                    )
-                    return {
-                        key: len(candidates[key])
-                        for key, digest in (await session.execute(query)).all()
-                        if digest and bytes(digest) == sha256(candidates[key].encode()).digest()
-                    }
-                matches = {}
-                for key, value in candidates.items():
-                    query = select(File.id).where(File.id == key, File.user_id == owner_id, content == value)
-                    if await session.scalar(query):
-                        matches[key] = len(value)
-                return matches
-        except Exception as error:
-            log.warning('Could not verify attachment records (%s); keeping inline text', type(error).__name__)
-            return {}
-
-    async def _drop_checked_files(self, session, chat: dict, owner_id: str) -> dict:
-        droppable = await self._droppable_files(session, chat, owner_id)
-        return bound_chat(chat, droppable_files=droppable)
+            if message.get('done') and row.done is False:
+                chat.updated_at = int(time.time())
 
     def _clean_null_bytes(self, obj):
         """Recursively remove null bytes from strings in dict/list structures."""
@@ -586,12 +511,10 @@ class ChatTable:
         return [
             ChatModel.model_validate(chat).model_copy(
                 update={
-                    'chat': bound_chat(
-                        {
-                            **(chat.chat or {}),
-                            'history': {'messages': messages.get(chat.id, {}), 'currentId': chat.current_message_id},
-                        }
-                    )
+                    'chat': {
+                        **(chat.chat or {}),
+                        'history': {'messages': messages.get(chat.id, {}), 'currentId': chat.current_message_id},
+                    }
                 }
             )
             for chat in chats
@@ -829,7 +752,6 @@ class ChatTable:
                 }
             )
 
-            chat.chat = await self._drop_checked_files(session, chat.chat, user_id)
             chat_item = Chat(**{**chat.model_dump(), 'chat': self._without_history(chat.chat)})
             session.add(chat_item)
             await session.flush()
@@ -851,6 +773,11 @@ class ChatTable:
     async def get_chat_ids_by_user_id(self, user_id: str, db: AsyncSession | None = None) -> list[str]:
         async with get_async_db_context(db) as session:
             result = await session.execute(select(Chat.id).filter_by(user_id=user_id))
+            return list(result.scalars().all())
+
+    async def get_shared_chat_ids_by_user_id(self, user_id: str, db: AsyncSession | None = None) -> list[str]:
+        async with get_async_db_context(db) as session:
+            result = await session.execute(select(Chat.id).filter_by(user_id=user_id).filter(Chat.share_id.isnot(None)))
             return list(result.scalars().all())
 
     async def get_chat_ids_by_user_id_and_folder_id(
@@ -973,8 +900,6 @@ class ChatTable:
                 log.info('Import: cleared %d dangling folder_id(s) for user %s', cleared, user_id)
 
             chats = [self._chat_import_form_to_chat_model(user_id, form_data) for form_data in chat_import_forms]
-            for chat in chats:
-                chat.chat = await self._drop_checked_files(session, chat.chat, user_id)
             session.add_all(Chat(**{**chat.model_dump(), 'chat': self._without_history(chat.chat)}) for chat in chats)
             await session.flush()
             for chat in chats:
@@ -1035,14 +960,10 @@ class ChatTable:
                             )
                         ):
                             updated['history']['messages'][mid] = message
-                        else:
-                            incoming = updated['history']['messages'][mid]
-                            updated['history']['messages'][mid] = keep_saved_shortening(message, incoming)
                     updated['history'] = self.merge_history(updated['history'], {})
                     self._repair_chat_current_id(updated)
 
                 updated = self._clean_null_bytes(updated)
-                updated = await self._drop_checked_files(session, updated, chat_item.user_id)
                 chat_item.chat = self._without_history(updated)
                 chat_item.title = updated.get('title', 'New Chat')
                 if 'history' in chat:
@@ -1051,7 +972,7 @@ class ChatTable:
                 if touch:
                     chat_item.updated_at = int(time.time())
 
-                for mid in updated.get('history', {}).get('messages') or {}:
+                for mid in chat.get('history', {}).get('messages') or {}:
                     message = updated['history']['messages'].get(mid)
                     if message and message != (stored.get('history', {}).get('messages') or {}).get(mid):
                         await ChatMessages.upsert_message(
@@ -1700,7 +1621,7 @@ class ChatTable:
             if filter:
                 query_key = filter.get('query')
                 if query_key:
-                    stmt = stmt.filter(Chat.title.ilike(f'%{query_key}%'))
+                    stmt = stmt.filter(Chat.title.icontains(query_key, autoescape=True))
 
                 order_by = filter.get('order_by')
                 direction = filter.get('direction')
@@ -1732,6 +1653,7 @@ class ChatTable:
                         'title': chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],
+                        'archived': True,
                     }
                 )
                 for chat in all_chats
@@ -1770,9 +1692,9 @@ class ChatTable:
         db: AsyncSession | None = None,
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
-            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at).filter_by(
-                user_id=user_id
-            )
+            stmt = select(
+                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, Chat.archived
+            ).filter_by(user_id=user_id)
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
             if not include_archived:
                 stmt = stmt.filter_by(archived=False)
@@ -1780,7 +1702,9 @@ class ChatTable:
             if filter:
                 query_key = filter.get('query')
                 if query_key:
-                    stmt = stmt.filter(Chat.title.ilike(f'%{query_key}%'))
+                    stmt = stmt.filter(Chat.title.icontains(query_key, autoescape=True))
+                if filter.get('archived') is not None:
+                    stmt = stmt.filter_by(archived=filter['archived'])
 
                 order_by = filter.get('order_by')
                 direction = filter.get('direction')
@@ -1810,6 +1734,7 @@ class ChatTable:
                         'updated_at': chat[2],
                         'created_at': chat[3],
                         'last_read_at': chat[4],
+                        'archived': bool(chat[5]),
                     }
                 )
                 for chat in all_chats
@@ -2150,18 +2075,28 @@ class ChatTable:
         except Exception:
             return False
 
-    async def get_chat_folder_id(self, id: str, user_id: str, db: AsyncSession | None = None) -> str | None:
+    async def get_chat_folder_id(self, id: str, user_id: str | None, db: AsyncSession | None = None) -> str | None:
         """
         Fetch only the folder_id column for a chat, without loading the full
         JSON blob. Returns None if chat doesn't exist or doesn't belong to user.
+        A user_id of None allows anyone's chat.
         """
         try:
             async with get_async_db_context(db) as session:
-                result = await session.execute(select(Chat.folder_id).filter_by(id=id, user_id=user_id))
+                result = await session.execute(
+                    select(Chat.folder_id).filter_by(id=id, **({'user_id': user_id} if user_id else {}))
+                )
                 row = result.first()
                 return row[0] if row else None
         except Exception:
             return None
+
+    async def get_chat_pinned_by_id_and_user_id(
+        self, id: str, user_id: str, db: AsyncSession | None = None
+    ) -> Row | None:
+        async with get_async_db_context(db) as session:
+            result = await session.execute(select(Chat.pinned).filter_by(id=id, user_id=user_id))
+            return result.first()
 
     async def count_unread_by_folder_ids(
         self,
@@ -2446,14 +2381,15 @@ class ChatTable:
             search_params = {}
             exact_match_clause = None
             if phrase_query:
+                escaped_phrase = phrase_query.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
                 exact_match_clause = or_(
-                    Chat.title.ilike(bindparam('phrase_title_key')),
+                    Chat.title.ilike(bindparam('phrase_title_key'), escape='\\'),
                     text(chat_search_message_content_match_sql(dialect_name, 'phrase_content_key')),
                 )
                 search_params.update(
                     {
-                        'phrase_title_key': f'%{phrase_query}%',
-                        'phrase_content_key': phrase_query,
+                        'phrase_title_key': f'%{escaped_phrase}%',
+                        'phrase_content_key': escaped_phrase,
                     }
                 )
 
@@ -2549,7 +2485,6 @@ class ChatTable:
             stmt = (
                 select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at)
                 .filter_by(folder_id=folder_id, user_id=user_id)
-                .filter(or_(Chat.pinned == False, Chat.pinned == None))
                 .filter_by(archived=False)
                 .where(Chat.meta['internal'].as_boolean().is_not(True))
             )
@@ -2590,7 +2525,6 @@ class ChatTable:
             stmt = (
                 select(Chat.id, Chat.title, Chat.user_id, Chat.updated_at, Chat.created_at, Chat.last_read_at)
                 .filter_by(folder_id=folder_id)
-                .filter(or_(Chat.pinned == False, Chat.pinned == None))
                 .filter_by(archived=False)
                 .where(Chat.meta['internal'].as_boolean().is_not(True))
             )
@@ -2656,9 +2590,10 @@ class ChatTable:
         if phrase:
 
             def match(key: str, value: str):
+                escaped = value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
                 return or_(
-                    Chat.title.ilike(f'%{value}%'),
-                    text(chat_search_message_content_match_sql(dialect_name, key)).bindparams(**{key: value}),
+                    Chat.title.ilike(f'%{escaped}%', escape='\\'),
+                    text(chat_search_message_content_match_sql(dialect_name, key)).bindparams(**{key: escaped}),
                 )
 
             terms = [term for term in chat_search_terms(phrase) if term != phrase]
@@ -2944,7 +2879,6 @@ class ChatTable:
             stmt = (
                 select(func.count(Chat.id))
                 .filter_by(folder_id=folder_id)
-                .filter(or_(Chat.pinned == False, Chat.pinned == None))
                 .filter_by(archived=False)
                 .where(Chat.meta['internal'].as_boolean().is_not(True))
             )
@@ -2974,8 +2908,6 @@ class ChatTable:
             async with get_async_db_context(db) as session:
                 chat = await session.get(Chat, id)
                 chat.folder_id = folder_id
-                if chat.user_id == user_id:
-                    chat.pinned = False
                 if folder_id is not None:
                     # Folder listings only show unarchived chats, so moving an archived
                     # chat into a folder would otherwise have no visible effect: the chat
@@ -2995,9 +2927,9 @@ class ChatTable:
         db: AsyncSession | None = None,
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
-            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at).filter_by(
-                user_id=user_id
-            )
+            stmt = select(
+                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, Chat.archived
+            ).filter_by(user_id=user_id)
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
             stmt = stmt.filter(resource_tag_filter('chat', Chat.id, [get_tag_id(tag_name)]))
             stmt = stmt.order_by(Chat.updated_at.desc(), Chat.id)
@@ -3017,6 +2949,7 @@ class ChatTable:
                         'updated_at': chat[2],
                         'created_at': chat[3],
                         'last_read_at': chat[4],
+                        'archived': bool(chat[5]),
                     }
                 )
                 for chat in all_chats

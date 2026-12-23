@@ -4,6 +4,7 @@ import io
 import stat
 import zipfile
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -147,6 +148,21 @@ async def test_follow_up_default_bounds_context_and_custom_template_keeps_full_t
     assert 'x' * 1001 not in default and 'x' * 2000 in custom
     assert 'image_url' not in default and 'example.invalid' not in default
     assert isinstance(messages[-1]['content'], list)
+
+
+@pytest.mark.asyncio
+async def test_an_oversized_tool_result_is_not_saved_to_a_connected_machine(monkeypatch):
+    """Oxy: a connected machine may not be allowed to hold company data."""
+    from open_webui.utils import machines, middleware
+
+    asked = AsyncMock(return_value={'home': '/home/user', 'path': '/home/user/result.txt'})
+    monkeypatch.setattr(machines, 'get_machine_json', asked)
+    monkeypatch.setattr(middleware.Config, 'get', AsyncMock(return_value=10))
+    metadata = {'tools': {'run_command': {'type': 'terminal'}}}
+    user = SimpleNamespace(id='user-1')
+    result, _, _ = await middleware.process_tool_result(None, 'query_rows', 'x' * 50, 'external', metadata, user)
+    assert result == 'x' * 10 + '\n\n[Truncated: 50 characters, limit 10]'
+    asked.assert_not_awaited()
 
 
 def test_follow_up_parser_rejects_non_strings_and_deduplicates_suggestions():

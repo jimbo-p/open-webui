@@ -6,8 +6,7 @@ import {
 	loadKeybindings,
 	matchKeybinding,
 	resetKeybindings,
-	Shortcut,
-	shortcuts
+	Shortcut
 } from './shortcuts';
 
 const escape = { key: 'Escape' } as KeyboardEvent;
@@ -19,7 +18,6 @@ describe('clearing chat input selections', () => {
 	it('leaves Escape available for dialogs without clearing selections by default', () => {
 		expect(matchKeybinding(escape)).toBe(Shortcut.CLOSE_MODAL);
 		expect(get(keybindings)[Shortcut.CLEAR_INPUT_SELECTIONS]).toBe('');
-		expect(shortcuts[Shortcut.CLEAR_INPUT_SELECTIONS]?.keys).toEqual([]);
 		expect(matchKeybinding({ key: 'Escape', shiftKey: true } as KeyboardEvent)).toBe(
 			Shortcut.FOCUS_INPUT
 		);

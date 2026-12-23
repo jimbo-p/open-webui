@@ -9,7 +9,7 @@ import time
 from open_webui.internal.db import Base, JSONField, get_async_db_context
 from open_webui.utils.misc import sanitize_metadata
 from pydantic import BaseModel, ConfigDict, model_validator
-from sqlalchemy import JSON, BigInteger, Column, String, Text, delete, func, select, update
+from sqlalchemy import JSON, BigInteger, Column, String, Text, and_, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -97,15 +97,6 @@ class FileMetadataResponse(BaseModel):
     updated_at: int  # timestamp in epoch
 
 
-class FileStatusModel(BaseModel):
-    """Owner and processing status of a file, read without its data column."""
-
-    id: str
-    user_id: str
-    status: str | None = None
-    error: str | None = None
-
-
 class FileListResponse(BaseModel):
     items: list[FileModelResponse]
     total: int
@@ -162,12 +153,17 @@ class FilesTable:
     async def get_file_by_id(
         self,
         id: str,
+        content: bool = True,
         db: AsyncSession | None = None,
     ) -> FileModel | None:
         """Look up a file by its primary key."""
         try:
             async with get_async_db_context(db) as db:
-                file = await db.get(File, id)
+                if content:
+                    file = await db.get(File, id)
+                else:
+                    result = await db.execute(select(*self._file_columns(False)).filter_by(id=id))
+                    file = result.first()
                 if not file:
                     return None
                 return FileModel.model_validate(file)
@@ -204,43 +200,23 @@ class FilesTable:
             except Exception:
                 return None
 
-    async def get_file_status_by_id(
-        self, id: str, include_error: bool = False, db: AsyncSession | None = None
-    ) -> FileStatusModel | None:
-        """Read the owner and data.status (and data.error if asked) in SQL, without loading data.content.
-
-        ``data`` is a JSON column; the subscripts become ``->>`` on PostgreSQL and
-        ``json_extract`` on SQLite, as in get_pending_files_for_knowledge. PostgreSQL
-        parses the whole json value for each subscript, so the error is only read when
-        asked for (once, when a stream ends in 'failed').
-        """
-        columns = [File.id, File.user_id, File.data['status'].as_string().label('status')]
-        if include_error:
-            columns.append(File.data['error'].as_string().label('error'))
-        try:
-            async with get_async_db_context(db) as session:
-                result = await session.execute(select(*columns).where(File.id == id))
+    async def get_file_status_by_id(self, id: str, db: AsyncSession | None = None) -> dict | None:
+        """Read the processing status, and the error once failed, without loading the extracted content."""
+        async with get_async_db_context(db) as db:
+            try:
+                result = await db.execute(select(File.data['status'].as_string()).filter_by(id=id))
                 row = result.first()
-                return FileStatusModel.model_validate(dict(row._mapping)) if row else None
-        except Exception:
-            # PostgreSQL cannot apply ->> to some stored json (a \u0000 escape anywhere in it);
-            # fall back to the full row so the status stays readable.
-            log.debug('status-only read failed for file %s; reading the full row', id, exc_info=True)
-            if db is not None:
-                try:
-                    await db.rollback()
-                except Exception:
-                    pass
-            file = await self.get_file_by_id(id, db=db)
-            if not file:
+                if not row:
+                    return None
+                status = row[0]
+                # Each JSON field read parses the whole data column, so read the error only on failure.
+                error = None
+                if status == 'failed':
+                    result = await db.execute(select(File.data['error'].as_string()).filter_by(id=id))
+                    error = result.scalar()
+                return {'status': status, 'error': error}
+            except Exception:
                 return None
-            data = file.data or {}
-            return FileStatusModel(
-                id=file.id,
-                user_id=file.user_id,
-                status=data.get('status'),
-                error=data.get('error') if include_error else None,
-            )
 
     async def get_files(self, db: AsyncSession | None = None) -> list[FileModel]:
         async with get_async_db_context(db) as db:
@@ -428,17 +404,20 @@ class FilesTable:
                 log.exception(f'Error updating file completely by id: {e}')
                 return None
 
-    async def update_file_hash_by_id(self, id: str, hash: str | None, db: AsyncSession | None = None) -> bool:
-        """Set the hash without loading the row: its data column can hold 100+ MB of text."""
+    async def update_file_hash_by_id(
+        self, id: str, hash: str | None, db: AsyncSession | None = None
+    ) -> FileModel | None:
         async with get_async_db_context(db) as db:
             try:
-                result = await db.execute(
-                    update(File).where(File.id == id).values(hash=hash, updated_at=int(time.time()))
-                )
+                result = await db.execute(select(File).filter_by(id=id))
+                file = result.scalars().first()
+                file.hash = hash
+                file.updated_at = int(time.time())
                 await db.commit()
-                return result.rowcount > 0
+
+                return FileModel.model_validate(file)
             except Exception:
-                return False
+                return None
 
     async def update_file_data_by_id(self, id: str, data: dict, db: AsyncSession | None = None) -> FileModel | None:
         async with get_async_db_context(db) as db:
@@ -452,23 +431,17 @@ class FilesTable:
             except Exception as e:
                 return None
 
-    async def update_file_metadata_by_id(self, id: str, meta: dict, db: AsyncSession | None = None) -> bool:
-        """Merge into meta reading only the meta column: the data column can hold 100+ MB of text."""
+    async def update_file_metadata_by_id(self, id: str, meta: dict, db: AsyncSession | None = None) -> FileModel | None:
         async with get_async_db_context(db) as db:
             try:
-                result = await db.execute(select(File.meta).where(File.id == id))
-                row = result.first()
-                if row is None:
-                    return False
-                await db.execute(
-                    update(File)
-                    .where(File.id == id)
-                    .values(meta={**(row.meta if row.meta else {}), **meta}, updated_at=int(time.time()))
-                )
+                result = await db.execute(select(File).filter_by(id=id))
+                file = result.scalars().first()
+                file.meta = {**(file.meta if file.meta else {}), **meta}
+                file.updated_at = int(time.time())
                 await db.commit()
-                return True
+                return FileModel.model_validate(file)
             except Exception:
-                return False
+                return None
 
     async def update_file_name_by_id(self, id: str, name: str, db: AsyncSession | None = None) -> FileModel | None:
         async with get_async_db_context(db) as db:
@@ -520,6 +493,51 @@ class FilesTable:
             except Exception as e:
                 log.warning(f'Error fetching pending files for knowledge {knowledge_id}: {e}')
                 return []
+
+    async def get_failed_files_for_knowledge(
+        self, knowledge_id: str, user_id: str, db: AsyncSession | None = None
+    ) -> list[FileModelResponse]:
+        """Return the user's uploads that failed before being added to this knowledge base, newest first.
+
+        Failures are left out once a later upload of the same name and folder was added.
+        """
+        async with get_async_db_context(db) as db:
+            # Lazy import to avoid circular dependency
+            from open_webui.models.knowledge import KnowledgeFile
+
+            result = await db.execute(
+                select(*self._file_columns(False), KnowledgeFile.id.label('link_id'), KnowledgeFile.directory_id)
+                .outerjoin(
+                    KnowledgeFile,
+                    and_(KnowledgeFile.file_id == File.id, KnowledgeFile.knowledge_id == knowledge_id),
+                )
+                .filter(File.user_id == user_id, File.meta['data']['knowledge_id'].as_string() == knowledge_id)
+                .order_by(File.created_at.desc(), File.id.desc())
+            )
+            added = set()
+            files = {}
+            for file in result.all():
+                if file.link_id:
+                    added.add((file.directory_id, file.filename))
+                elif (file.meta['data'].get('directory_id'), file.filename) not in added:
+                    files[file.id] = file
+            if not files:
+                return []
+
+            # Reading the status parses the extracted text, so only files that were never added are checked.
+            result = await db.execute(
+                select(File.id, File.data['error'].as_string()).filter(
+                    File.id.in_(files), File.data['status'].as_string() == 'failed'
+                )
+            )
+            errors = dict(result.all())
+            return [
+                FileModelResponse.model_validate(file, from_attributes=True).model_copy(
+                    update={'data': {'status': 'failed', 'error': errors[file.id]}}
+                )
+                for file in files.values()
+                if file.id in errors
+            ]
 
     async def delete_file_by_id(self, id: str, db: AsyncSession | None = None) -> bool:
         async with get_async_db_context(db) as db:

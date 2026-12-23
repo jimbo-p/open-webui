@@ -204,7 +204,7 @@ async def test_native_agent_receives_refreshed_system_instructions(monkeypatch):
 
     from open_webui.utils.agents import runner
 
-    transport = SimpleNamespace(start=AsyncMock(), close=AsyncMock(), raise_if_failed=lambda: None)
+    transport = SimpleNamespace(user_id='pilot', start=AsyncMock(), close=AsyncMock(), raise_if_failed=lambda: None)
     output = SimpleNamespace(state={}, items=[], flush=AsyncMock())
     monkeypatch.setattr(runner.MachineTransport, 'resolve', AsyncMock(return_value=transport))
     monkeypatch.setattr(runner, 'Output', lambda *args: output)

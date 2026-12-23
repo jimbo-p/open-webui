@@ -16,6 +16,7 @@ const period = (hour: number) =>
 							: 'night';
 
 // First word of the name with its first letter upper-cased, so "tim" greets as "Tim".
+// Oxy: the company directory lists people as "Last, First", so greet by the word after the comma.
 export const firstNameOf = (name?: string | null) => {
 	const [family, ...given] = (name ?? '').split(',');
 	const full = given.join(' ').trim() || family.trim();

@@ -87,6 +87,16 @@
 			description: $i18n.t('settings.admin.models.builtinTools.tasks.description'),
 			enabled: $config?.features?.enable_tasks
 		},
+		canvas: {
+			label: $i18n.t('settings.admin.models.builtinTools.canvas.label'),
+			description: $i18n.t('settings.admin.models.builtinTools.canvas.description'),
+			enabled: $config?.features?.enable_canvas
+		},
+		artifacts: {
+			label: $i18n.t('settings.admin.models.builtinTools.artifacts.label'),
+			description: $i18n.t('settings.admin.models.builtinTools.artifacts.description'),
+			enabled: $config?.features?.enable_artifacts
+		},
 		automations: {
 			label: $i18n.t('settings.admin.models.builtinTools.automations.label'),
 			description: $i18n.t('settings.admin.models.builtinTools.automations.description'),
@@ -131,7 +141,9 @@
 	export let capabilities: Record<string, boolean> = {};
 	export let disabled = false;
 	$: effectiveBuiltinTools = { ...builtinToolDefaults, ...builtinTools };
-	$: enabledTools = allTools.filter((key) => (effectiveBuiltinTools[key] ?? key !== 'visualizations'));
+	$: enabledTools = allTools.filter(
+		(key) => effectiveBuiltinTools[key] ?? key !== 'visualizations'
+	);
 
 	const setBuiltinTool = (tool: keyof typeof toolLabels, checked: boolean) => {
 		builtinTools = { ...builtinTools, [tool]: checked };

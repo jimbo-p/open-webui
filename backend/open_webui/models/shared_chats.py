@@ -4,10 +4,10 @@ import uuid
 from typing import Literal, Optional
 
 from open_webui.internal.db import Base, JSONField, get_async_db_context
-from open_webui.utils.chat_bounds import bound_chat
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import JSON, BigInteger, Column, ForeignKey, Text, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 log = logging.getLogger(__name__)
 
@@ -84,7 +84,7 @@ class SharedChatsTable:
                 chat_id=chat_id,
                 user_id=user_id,
                 title=chat.title,
-                chat={**bound_chat(chat.chat), 'share_mode': share_mode},
+                chat={**chat.chat, 'share_mode': share_mode},
                 created_at=now,
                 updated_at=now,
             )
@@ -113,7 +113,7 @@ class SharedChatsTable:
 
             shared_chat.title = chat.title
             shared_chat.chat = {
-                **bound_chat(chat.chat),
+                **chat.chat,
                 'share_mode': shared_chat.chat.get('share_mode'),
                 **(form_data.model_dump(exclude_unset=True) if form_data else {}),
             }
@@ -132,7 +132,7 @@ class SharedChatsTable:
 
                     chat = await Chats.get_chat_by_id(shared.chat_id, db=db)
                     if chat:
-                        shared.chat = bound_chat(chat.chat)
+                        shared.chat = chat.chat
                         shared.title = chat.title
                 shared.chat = {**shared.chat, 'share_mode': share_mode}
                 await db.commit()
@@ -166,12 +166,12 @@ class SharedChatsTable:
     ) -> list[SharedChatResponse]:
         """List all shared chats created by a user."""
         async with get_async_db_context(db) as db:
-            stmt = select(SharedChat).filter_by(user_id=user_id)
+            stmt = select(SharedChat).options(defer(SharedChat.chat)).filter_by(user_id=user_id)
 
             if filter:
                 query_key = filter.get('query')
                 if query_key:
-                    stmt = stmt.filter(SharedChat.title.ilike(f'%{query_key}%'))
+                    stmt = stmt.filter(SharedChat.title.icontains(query_key, autoescape=True))
 
                 order_by = filter.get('order_by')
                 direction = filter.get('direction')
