@@ -30,6 +30,7 @@ the purpose of a change, its own code is used unmodified.
   context now carries `sid`, so a delegated check stops when that sign-in is ended.
 * **Managed memory.** The managed section of a system prompt survives stale tabs and settings saves.
 * **Files kept as originals.** Spreadsheets, GIS, CAD and BI files are stored without text extraction.
+  So is a ZIP that holds such files and no document (added after the release, December 25).
 * **Retrieval.** All files attached to a question share one embedding of it, also when the service refuses it. A query
   too long for the embedding model is clipped. Token chunks omit `start_index`, which nothing reads and which is slow to
   compute with an overlap. pgvector uses the externally managed schema. The token splitter keeps its tokens in an array.
@@ -43,7 +44,8 @@ the purpose of a change, its own code is used unmodified.
 * **Models.** Administrator defaults for built-in tools merge per category, in the server and in the model editor.
   The editor does not offer Skills.
 * **Interface.** The new-chat page waits for the model list, "Last, First" names are greeted by first name, and
-  Escape does not clear the selected tools.
+  Escape does not clear the selected tools. A message goes out with a file whose text could not be read: the
+  file is stored and tools can open it, and the warning stays (added after the release, December 25).
 * **Build.** Corporate certificates.
 
 ## Settings that belong to this image
