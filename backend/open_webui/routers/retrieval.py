@@ -67,7 +67,7 @@ from open_webui.models.users import UserModel, Users
 # Document loaders
 from open_webui.retrieval.loaders.base import Document
 from open_webui.retrieval.loaders.youtube import YoutubeLoader, YoutubeTranscriptError
-from open_webui.retrieval.skip_extraction import skip_extraction_reason, skip_extraction_stub
+from open_webui.retrieval.skip_extraction import skip_archive_reason, skip_extraction_reason, skip_extraction_stub
 from open_webui.retrieval.splitters import (
     MarkdownHeaderTextSplitter,
     RecursiveCharacterTextSplitter,
@@ -1848,6 +1848,9 @@ async def index_file(
                 file_path = file.path
                 if file_path:
                     file_path = await asyncio.to_thread(Storage.get_file, file_path)
+                    skip_reason = await asyncio.to_thread(skip_archive_reason, file.filename, file_path)
+                    if skip_reason:
+                        return await _store_without_extraction(request, file, user, db, skip_reason)
                     loader = build_loader_from_config(config)
                     loader.user = user
                     loader.metadata = {

@@ -1,9 +1,11 @@
 """Fork-only: skip Tika and embeddings for formats that are never worth it.
 
-Zip-of-documents is still extracted. These are structured data, coordinate,
-binary, or array containers that produce poor search chunks.
+Zip-of-documents is still extracted; a ZIP of data files is not. These are
+structured data, coordinate, binary, or array containers that produce poor
+search chunks.
 """
 
+import zipfile
 from pathlib import Path
 
 # Structured/tabular data, GIS, CAD, meshes, and scientific arrays. Not
@@ -156,6 +158,12 @@ SKIP_EXTRACTION_MIME_TYPES = frozenset(
 )
 
 
+# One of these in a ZIP is reason enough to read all of it.
+DOCUMENT_EXTENSIONS = frozenset(
+    {'pdf', 'doc', 'docx', 'ppt', 'pptx', 'rtf', 'odt', 'odp', 'msg', 'eml', 'html', 'htm', 'epub', 'one'}
+)
+
+
 def _extension(filename: str | None) -> str:
     if not filename:
         return ''
@@ -171,6 +179,25 @@ def skip_extraction_reason(filename: str | None, content_type: str | None = None
     if mime in SKIP_EXTRACTION_MIME_TYPES:
         return mime
     return None
+
+
+def skip_archive_reason(filename: str | None, file_path: str) -> str | None:
+    """Return a short reason if this ZIP holds data files (a README beside them is fine) and no documents.
+
+    Reading in a CSV of 80 MB from a ZIP takes minutes, and the message waits for it. On its own the
+    same CSV is skipped.
+    """
+    if _extension(filename) != 'zip':
+        return None
+    try:
+        with zipfile.ZipFile(file_path) as archive:
+            entries = [entry for entry in archive.infolist() if not entry.is_dir()]
+    except (zipfile.BadZipFile, OSError):
+        return None
+    if any(_extension(entry.filename) in DOCUMENT_EXTENSIONS for entry in entries):
+        return None
+    data = sum(entry.file_size for entry in entries if skip_extraction_reason(entry.filename))
+    return 'zip of data files' if data and data >= 0.9 * sum(entry.file_size for entry in entries) else None
 
 
 def skip_extraction_stub(filename: str, file_id: str, reason: str) -> str:
