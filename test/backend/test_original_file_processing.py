@@ -1,5 +1,6 @@
 """Original-only uploads retain their blobs without entering extraction or embedding."""
 
+import zipfile
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -228,6 +229,31 @@ async def test_batch_excludes_original_only_files_but_indexes_searchable_text(pr
     else:
         p.save_docs.assert_not_called()
     p.loader.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('names,skipped', [(('daily.csv',), True), (('daily.csv', 'report.pdf'), False)])
+async def test_zip_of_data_files_keeps_original_and_other_zips_reach_the_loader(
+    processing, monkeypatch, tmp_path, names, skipped
+):
+    p = processing
+    path = tmp_path / 'pack.zip'
+    with zipfile.ZipFile(path, 'w') as target:
+        for name in names:
+            target.writestr(name, b'x' * 1000)
+    monkeypatch.setattr(retrieval, 'Storage', SimpleNamespace(get_file=Mock(return_value=str(path))))
+    file = p.records['file'] = stored_file('file', 'pack.zip', 'application/zip')
+    if skipped:
+        result = await retrieval.index_file(p.request, retrieval.ProcessFileForm(file_id=file.id), p.user, p.db)
+        assert result['status'] is True and 'stored as the original blob (id file)' in result['content']
+        assert file.data['skip_extraction_reason'] == 'zip of data files'
+        assert file.path == '/originals/file' and file.hash == 'original-hash-file'
+        p.loader.assert_not_called()
+        p.save_docs.assert_not_called()
+    else:
+        with pytest.raises(Exception):
+            await retrieval.index_file(p.request, retrieval.ProcessFileForm(file_id=file.id), p.user, p.db)
+        p.loader.assert_called_once()
 
 
 @pytest.mark.asyncio

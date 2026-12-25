@@ -1284,7 +1284,9 @@
 						toast.warning(uploadedFile.error);
 					}
 
-					fileItem.status = uploadedFile.error ? 'error' : 'uploaded';
+					// Fork-only: the file is stored, only its text could not be read. Tools can still
+					// open it, so it must not hold the message back; the warning above stays.
+					fileItem.status = 'uploaded';
 					fileItem.error = uploadedFile.error ?? '';
 					fileItem.file = uploadedFile;
 					fileItem.id = uploadedFile.id;
